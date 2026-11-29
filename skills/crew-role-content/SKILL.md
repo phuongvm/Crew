@@ -1,7 +1,7 @@
 ---
 name: crew-role-content
 description: "Create crew card content: reports, pages, posts, and media."
-version: 0.11.0
+version: 0.11.1
 ---
 # Crew content pass
 

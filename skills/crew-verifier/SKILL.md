@@ -1,7 +1,7 @@
 ---
 name: crew-verifier
 description: "Use when verifying an independent card. Proof-first review."
-version: 0.11.0
+version: 0.11.1
 ---
 # Crew verifier pass
 

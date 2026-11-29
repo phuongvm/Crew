@@ -1,7 +1,7 @@
 ---
 name: crew
 description: "Plan and coordinate /crew cards, intake, and contracts."
-version: 0.11.0
+version: 0.11.1
 ---
 # /crew - coordinator intake
 

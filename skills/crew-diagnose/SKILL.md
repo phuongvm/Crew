@@ -1,7 +1,7 @@
 ---
 name: crew-diagnose
 description: "Run /crew-diagnose for read-only card diagnosis by state"
-version: 0.11.0
+version: 0.11.1
 ---
 
 # /crew-diagnose [state] - a diagnosis per card, and how each would resume
