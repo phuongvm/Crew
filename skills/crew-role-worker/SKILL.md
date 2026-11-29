@@ -1,7 +1,7 @@
 ---
 name: crew-role-worker
 description: "Implement crew card code, config, and infra with disk proof"
-version: 0.10.10
+version: 0.11.0
 ---
 # Crew worker pass
 
