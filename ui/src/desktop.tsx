@@ -100,6 +100,13 @@ const WATCH_MS = 5000
 // A card newly blocked (Needs you): Crew's own toast with an "Open in Crew" button, plus the OS notification when the owner
 // is away (Desktop fires ctx.os.notify only then). Hermes Desktop's stock Kanban toast cannot be redirected by a plugin
 // (docs/desktop/v2/build.md "Blocked-card popup"), so this one stands next to it. Each door is feature-detected.
+function isDocumentHidden(): boolean {
+  if (typeof document === 'undefined') return false
+  if (document.visibilityState === 'hidden') return true
+  if (document.visibilityState === 'prerender') return false
+  return Boolean(document.hidden)
+}
+
 function watchBlocked(ctx: WatchCtx, api: CrewApi) {
   const host = sdk.host
   if (!host?.notify || typeof ctx.setInterval !== 'function') return
@@ -114,8 +121,15 @@ function watchBlocked(ctx: WatchCtx, api: CrewApi) {
     })
     try { ctx.os?.notify({ title: 'Crew: a card needs you', body: t.message + '\n' + t.detail }) } catch { /* no OS door: the toast stands */ }
   })
-  void tick()
-  ctx.setInterval(() => { void tick() }, WATCH_MS)
+  let inFlight = false
+  const poll = () => {
+    if (inFlight || isDocumentHidden()) return
+    inFlight = true
+    void tick().finally(() => { inFlight = false })
+  }
+  poll()
+  const stop = ctx.setInterval(poll, WATCH_MS)
+  if (typeof stop === 'function' && typeof ctx.onDispose === 'function') ctx.onDispose(stop)
 }
 
 // Shareable ticket links in chat ("[t_x](<dashboard>/crew?card=t_x)", crew_card.card_md_link) open in-app. Desktop's

@@ -31,7 +31,9 @@ What replaces the daemon's own request checks (crew_graph_serve.Handler):
 
 from __future__ import annotations
 
+import atexit
 import base64
+import concurrent.futures
 import importlib
 import importlib.util
 import json
@@ -45,6 +47,7 @@ import threading
 import time
 import urllib.error
 import urllib.parse
+from typing import Any, Callable, Hashable, Literal
 from fastapi import APIRouter, Body, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
@@ -172,44 +175,396 @@ _crew_stamp = ()                 # _script_mtimes() when _crew_mod was loaded
 _crew_loaded_before = []         # the module a failed reload falls back to
 
 # Repeated identical reads (the board and the card being watched, polled by Desktop and every dashboard
-# tab) are served from a short-TTL cache with single-flight per key. Without it each poll re-renders the
-# whole graph, and those renders are CPU-bound Python sharing one GIL, so a wave of concurrent misses
-# costs one render per reader. With the cache one build serves the whole wave.
+# tab) are served from a 4-state Singleflight SWR cache (EMPTY, COMPUTING_COLD, FRESH, STALE_REFRESHING)
+# backed by a bounded 2-worker ThreadPoolExecutor. One build serves a concurrent wave, stale reads within
+# _CACHE_MAX_STALE_S return within the 2.0 s soft deadline without piling workers (no-replacement-while-running),
+# unrelated key refreshes prune only entries older than _CACHE_MAX_STALE_S, and cold stalls fail closed at 10.0 s (504).
 _CACHE_TTL_SECONDS = 3.0
+_CACHE_SWR_SOFT_DEADLINE_S = 2.0
+_CACHE_COLD_TIMEOUT_S = 10.0
+_CACHE_MAX_STALE_S = 30.0
 # /healthz answers for the board it just read: a cached one could report health the plugin no longer has,
 # so it is the one GET that always builds.
 _UNCACHED_PATHS = ("/healthz",)
-_cache = {}                      # key -> (expires_monotonic, (status, content, content_type))
-_cache_lock = threading.Lock()
-_cache_generation = 0            # bumped by every write; a build from before it is never published
-_key_locks = {}
-_key_locks_guard = threading.Lock()
+_COLD_TIMEOUT_RESPONSE = (504, b'{"error":"crew_board_timeout"}', "application/json")
+_cache_monotonic = time.monotonic
+
+CacheState = Literal["EMPTY", "COMPUTING_COLD", "FRESH", "STALE_REFRESHING"]
+BuiltAnswer = tuple[int, bytes, str]
 
 
-def _key_lock(key):
-    """The single-flight lock for one cache key, so a wave waits for one render, not N."""
-    with _key_locks_guard:
-        lock = _key_locks.get(key)
-        if lock is None:
-            lock = _key_locks[key] = threading.Lock()
-        return lock
+def _copy_built(built: tuple[int, bytes | str, str]) -> BuiltAnswer:
+    status, content, content_type = built
+    raw = content.encode("utf-8") if isinstance(content, str) else bytes(content)
+    return int(status), raw, str(content_type)
 
 
-def _render_answer(make):
+def _render_answer(make) -> BuiltAnswer:
     """(status, content bytes, content type) from one builder call."""
     crew = _crew()
     with crew.CG.read_session():   # handles live for this render only
         status, body, content_type = make(crew)
-    return status, (body.encode("utf-8") if isinstance(body, str) else body), content_type
+    return _copy_built((status, body, content_type))
 
 
-def _invalidate():
+class _RenderCacheEntry:
+    def __init__(self, key: Hashable) -> None:
+        self.key = key
+        self.lock = threading.Lock()
+        self.cond = threading.Condition(self.lock)
+        self.state: CacheState = "EMPTY"
+        self.gen: int = 0
+        self.ts: float = 0.0
+        self.value: BuiltAnswer | None = None
+        self.in_flight: concurrent.futures.Future | None = None
+        self.cancel_event: threading.Event = threading.Event()
+        self.outcome_gen: int = 0
+        self.outcome_result: BuiltAnswer | None = None
+        self.outcome_error: BaseException | None = None
+
+
+class CrewRenderSWRCache:
+    """4-state Singleflight SWR cache with bounded 2-worker executor and no-replacement-while-running."""
+
+    def __init__(self, max_workers: int = 2) -> None:
+        self._max_workers = max_workers
+        self._guard = threading.Lock()
+        self._entries: dict[Hashable, _RenderCacheEntry] = {}
+        self._executor: concurrent.futures.ThreadPoolExecutor | None = concurrent.futures.ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix="crew-render-cache",
+        )
+
+    def _get_executor(self) -> concurrent.futures.ThreadPoolExecutor:
+        with self._guard:
+            if self._executor is None or getattr(self._executor, "_shutdown", False):
+                self._executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=self._max_workers,
+                    thread_name_prefix="crew-render-cache",
+                )
+            return self._executor
+
+    def _get_entry(self, key: Hashable) -> _RenderCacheEntry:
+        with self._guard:
+            entry = self._entries.get(key)
+            if entry is None:
+                entry = _RenderCacheEntry(key)
+                self._entries[key] = entry
+            return entry
+
+    def _prune_expired(self, now: float, keep_key: Hashable) -> None:
+        max_stale = float(_CACHE_MAX_STALE_S)
+        with self._guard:
+            candidates = [(k, e) for k, e in self._entries.items() if k != keep_key]
+        stale_keys: list[Hashable] = []
+        for k, entry in candidates:
+            if entry.in_flight is not None:
+                continue
+            if entry.lock.acquire(blocking=False):
+                try:
+                    if entry.in_flight is None and entry.state != "COMPUTING_COLD":
+                        if entry.value is None or (now - entry.ts) > max_stale:
+                            entry.state = "EMPTY"
+                            entry.value = None
+                            entry.ts = 0.0
+                            stale_keys.append(k)
+                finally:
+                    entry.lock.release()
+        if stale_keys:
+            with self._guard:
+                for k in stale_keys:
+                    cur = self._entries.get(k)
+                    if cur is not None and cur.in_flight is None and cur.value is None and cur.state == "EMPTY":
+                        self._entries.pop(k, None)
+
+    def _run_worker(
+        self,
+        entry: _RenderCacheEntry,
+        run_gen: int,
+        cancel_event: threading.Event,
+        make: Callable,
+    ) -> None:
+        try:
+            if cancel_event.is_set():
+                return
+            built = _render_answer(make)
+            now_after = _cache_monotonic()
+            prune = False
+            with entry.lock:
+                entry.outcome_gen = run_gen
+                entry.outcome_result = built
+                entry.outcome_error = None
+                if entry.gen == run_gen and not cancel_event.is_set():
+                    if 200 <= built[0] < 300:
+                        entry.value = built
+                        entry.ts = now_after
+                        entry.state = "FRESH"
+                        prune = True
+                    elif entry.value is not None:
+                        # Non-2xx on stale refresh: retain prior clean value without resetting ts.
+                        entry.state = "FRESH"
+                    else:
+                        entry.state = "EMPTY"
+                        entry.value = None
+                        entry.ts = 0.0
+            if prune:
+                self._prune_expired(now_after, entry.key)
+        except Exception as exc:  # noqa: BLE001 - captured onto entry outcome for cold callers or retained stale
+            with entry.lock:
+                entry.outcome_gen = run_gen
+                entry.outcome_error = exc
+                entry.outcome_result = None
+                if entry.gen == run_gen and not cancel_event.is_set():
+                    if entry.value is not None:
+                        # Exception on stale refresh: retain prior clean value without resetting ts.
+                        entry.state = "FRESH"
+                    else:
+                        entry.state = "EMPTY"
+                        entry.value = None
+                        entry.ts = 0.0
+        finally:
+            with entry.lock:
+                entry.in_flight = None
+                entry.cond.notify_all()
+
+    def get_or_compute(self, key: Hashable, make: Callable, *, ttl_s: float) -> BuiltAnswer:
+        entry = self._get_entry(key)
+        cold_deadline = _cache_monotonic() + float(_CACHE_COLD_TIMEOUT_S)
+        max_stale = float(_CACHE_MAX_STALE_S)
+        soft_deadline = float(_CACHE_SWR_SOFT_DEADLINE_S)
+
+        while True:
+            with entry.lock:
+                now = _cache_monotonic()
+                age = (now - entry.ts) if entry.value is not None else float("inf")
+
+                if entry.state == "FRESH" and entry.value is not None and age <= ttl_s:
+                    return _copy_built(entry.value)
+
+                if entry.value is not None and age > max_stale:
+                    # Evict entries past MAX_STALE_S so they are never served stale.
+                    entry.value = None
+                    entry.ts = 0.0
+                    entry.state = "EMPTY"
+                    entry.gen += 1
+                    entry.cancel_event.set()
+                    if entry.in_flight is not None and entry.in_flight.cancel():
+                        entry.in_flight = None
+
+                if entry.value is not None:
+                    # Stale hit (ttl_s < age <= max_stale): spawn at most 1 background refresh worker.
+                    stale_snapshot = _copy_built(entry.value)
+                    if entry.in_flight is None:
+                        entry.state = "STALE_REFRESHING"
+                        entry.gen += 1
+                        run_gen = entry.gen
+                        entry.cancel_event = threading.Event()
+                        fut = self._get_executor().submit(
+                            self._run_worker, entry, run_gen, entry.cancel_event, make
+                        )
+                        entry.in_flight = fut
+                    elif entry.state == "FRESH":
+                        entry.state = "STALE_REFRESHING"
+
+                    soft_end = time.monotonic() + soft_deadline
+                    while entry.state == "STALE_REFRESHING":
+                        rem = soft_end - time.monotonic()
+                        if rem <= 0:
+                            break
+                        entry.cond.wait(timeout=rem)
+
+                    if entry.state == "FRESH" and entry.value is not None:
+                        return _copy_built(entry.value)
+                    return stale_snapshot
+
+                # Cold miss: enforce strict no-replacement-while-running before spawning.
+                while entry.in_flight is not None and entry.state != "COMPUTING_COLD" and entry.value is None:
+                    rem = cold_deadline - _cache_monotonic()
+                    if rem <= 0:
+                        return _copy_built(_COLD_TIMEOUT_RESPONSE)
+                    entry.cond.wait(timeout=min(rem, 0.25))
+
+                if entry.value is not None:
+                    continue
+
+                if entry.state == "COMPUTING_COLD":
+                    wait_gen = entry.gen
+                else:
+                    entry.state = "COMPUTING_COLD"
+                    entry.gen += 1
+                    wait_gen = entry.gen
+                    entry.cancel_event = threading.Event()
+                    fut = self._get_executor().submit(
+                        self._run_worker, entry, wait_gen, entry.cancel_event, make
+                    )
+                    entry.in_flight = fut
+
+                while (
+                    entry.outcome_gen != wait_gen
+                    and (entry.gen == wait_gen and entry.state == "COMPUTING_COLD" or entry.in_flight is not None)
+                ):
+                    rem = cold_deadline - _cache_monotonic()
+                    if rem <= 0:
+                        if entry.gen == wait_gen:
+                            entry.gen += 1
+                            entry.state = "EMPTY"
+                            entry.value = None
+                            entry.ts = 0.0
+                            entry.cancel_event.set()
+                            if entry.in_flight is not None and entry.in_flight.cancel():
+                                entry.in_flight = None
+                            entry.cond.notify_all()
+                        return _copy_built(_COLD_TIMEOUT_RESPONSE)
+                    entry.cond.wait(timeout=min(rem, 0.25))
+
+                if entry.outcome_gen == wait_gen:
+                    if entry.outcome_error is not None:
+                        raise entry.outcome_error
+                    if entry.outcome_result is not None:
+                        return _copy_built(entry.outcome_result)
+
+                if _cache_monotonic() >= cold_deadline:
+                    return _copy_built(_COLD_TIMEOUT_RESPONSE)
+
+    def invalidate(self) -> int:
+        with self._guard:
+            entries = list(self._entries.values())
+        count = 0
+        for entry in entries:
+            with entry.lock:
+                entry.gen += 1
+                entry.state = "EMPTY"
+                entry.value = None
+                entry.ts = 0.0
+                entry.cancel_event.set()
+                if entry.in_flight is not None and entry.in_flight.cancel():
+                    entry.in_flight = None
+                entry.cond.notify_all()
+                count += 1
+        return count
+
+    def reset(self) -> None:
+        self.invalidate()
+        with self._guard:
+            idle = [k for k, e in self._entries.items() if e.in_flight is None]
+            for k in idle:
+                self._entries.pop(k, None)
+
+    def shutdown(self, wait: bool = True, timeout_s: float = 5.0) -> None:
+        with self._guard:
+            entries = list(self._entries.values())
+            self._entries.clear()
+            executor = self._executor
+            self._executor = None
+
+        running: list[concurrent.futures.Future] = []
+        for entry in entries:
+            with entry.lock:
+                entry.gen += 1
+                entry.state = "EMPTY"
+                entry.value = None
+                entry.ts = 0.0
+                entry.cancel_event.set()
+                if entry.in_flight is not None:
+                    if not entry.in_flight.cancel():
+                        running.append(entry.in_flight)
+                    entry.in_flight = None
+                entry.cond.notify_all()
+
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
+        if wait and running:
+            concurrent.futures.wait(running, timeout=timeout_s)
+
+    def inspect_entry(self, key: Hashable) -> dict[str, Any]:
+        with self._guard:
+            entry = self._entries.get(key)
+        if entry is None:
+            return {
+                "exists": False,
+                "state": "EMPTY",
+                "gen": 0,
+                "ts": 0.0,
+                "age_s": None,
+                "has_value": False,
+                "value": None,
+                "in_flight": None,
+            }
+        with entry.lock:
+            now = _cache_monotonic()
+            return {
+                "exists": True,
+                "state": entry.state,
+                "gen": entry.gen,
+                "ts": entry.ts,
+                "age_s": (now - entry.ts) if entry.value is not None else None,
+                "has_value": entry.value is not None,
+                "value": _copy_built(entry.value) if entry.value is not None else None,
+                "in_flight": entry.in_flight,
+            }
+
+    def seed_entry(self, key: Hashable, built: tuple[int, bytes | str, str], age_s: float = 0.0) -> None:
+        entry = self._get_entry(key)
+        with entry.lock:
+            entry.gen += 1
+            entry.cancel_event.set()
+            if entry.in_flight is not None and entry.in_flight.cancel():
+                entry.in_flight = None
+            entry.value = _copy_built(built)
+            entry.ts = _cache_monotonic() - float(age_s)
+            entry.state = "FRESH"
+            entry.cond.notify_all()
+
+    def size(self) -> int:
+        with self._guard:
+            entries = list(self._entries.values())
+        count = 0
+        for entry in entries:
+            with entry.lock:
+                if entry.value is not None or entry.in_flight is not None or entry.state != "EMPTY":
+                    count += 1
+        return count
+
+
+_RENDER_CACHE = CrewRenderSWRCache(max_workers=2)
+
+
+def _invalidate() -> None:
     """Drop every cached read after a write, and disown builds already in flight: a render that
-    started before the write and finishes after it would otherwise publish the pre-write board."""
-    global _cache_generation
-    with _cache_lock:
-        _cache.clear()
-        _cache_generation += 1
+    started before the write and finishes after it never publishes the pre-write board."""
+    _RENDER_CACHE.invalidate()
+
+
+def shutdown_render_cache(wait: bool = True, timeout_s: float = 5.0) -> None:
+    """Cancel queued renders and optionally wait up to timeout_s for running renders to finish."""
+    _RENDER_CACHE.shutdown(wait=wait, timeout_s=timeout_s)
+
+
+def reset_render_cache() -> None:
+    """Clear cached render entries for test isolation while keeping the executor usable."""
+    _RENDER_CACHE.reset()
+
+
+def inspect_render_cache_entry(key: Hashable) -> dict[str, Any]:
+    """Narrow test seam returning a defensive snapshot of one cache key's state."""
+    return _RENDER_CACHE.inspect_entry(key)
+
+
+def seed_render_cache_entry_for_test(
+    key: Hashable,
+    built: tuple[int, bytes | str, str],
+    age_s: float = 0.0,
+) -> None:
+    """Narrow test seam seeding a cached response at a controlled monotonic age."""
+    _RENDER_CACHE.seed_entry(key, built, age_s=age_s)
+
+
+def render_cache_size() -> int:
+    """Narrow test seam reporting the number of active cached entries."""
+    return _RENDER_CACHE.size()
+
+
+atexit.register(lambda: shutdown_render_cache(wait=False))
 
 
 def _board_identity() -> str:
@@ -222,58 +577,19 @@ def _board_identity() -> str:
         return ""
 
 
-def _build(request: Request, make, embed: str | None):
-    """This GET's answer from the cache; writes (acks) always build fresh.
-
-    Stale-while-revalidate: a request that finds the entry expired takes the refresh lock when it is
-    free and rebuilds; otherwise it is answered from the value already there. Waiting threads would
-    hold FastAPI's whole pool while one render runs, and the pool is what every other route needs.
-
-    """
+def _build(request: Request, make, embed: str | None) -> BuiltAnswer:
+    """This GET's answer from the 4-state SWR cache; writes (acks) and /healthz always build fresh."""
     key = (request.method, request.url.path, request.url.query, embed or "", _board_identity())
     cacheable = request.method == "GET" and not request.url.path.rstrip("/").endswith(_UNCACHED_PATHS)
-    ttl = _CACHE_TTL_SECONDS if cacheable else 0.0
-    if not ttl:
+    ttl = float(_CACHE_TTL_SECONDS) if cacheable else 0.0
+    if ttl <= 0.0:
         built = _render_answer(make)
-        # A write (ack, card action) changes the board: drop the reads so the next poll shows it,
-        # instead of serving the pre-write answer for the rest of the TTL.
-        _invalidate()
+        if request.method != "GET":
+            # A write (ack, card action) changes the board: drop the reads so the next poll shows it,
+            # instead of serving the pre-write answer for the rest of the TTL.
+            _invalidate()
         return built
-    entry = _cache.get(key)
-    if entry is not None and entry[0] > time.monotonic():
-        return entry[1]
-    if entry is not None:                 # stale: one refresher, everyone else is served
-        lock = _key_lock(key)
-        if not lock.acquire(blocking=False):
-            return entry[1]
-        try:
-            entry = _cache.get(key)
-            if entry is not None and entry[0] > time.monotonic():
-                return entry[1]
-            return _refresh(key, make, ttl)
-        finally:
-            lock.release()
-    with _key_lock(key):                  # cold: the first wave waits for the one build
-        entry = _cache.get(key)
-        if entry is not None:
-            return entry[1]
-        return _refresh(key, make, ttl)
-
-
-def _refresh(key, make, ttl):
-    """Build one answer and store it; an error answer is never cached, and an expired entry is dropped
-    rather than kept for the life of the process (the process outlives every card a board ever held)."""
-    with _cache_lock:
-        generation = _cache_generation
-    built = _render_answer(make)
-    if 200 <= built[0] < 300:
-        now = time.monotonic()
-        with _cache_lock:
-            if generation == _cache_generation:      # a write landed meanwhile: do not publish this one
-                _cache[key] = (now + ttl, built)
-            for stale in [k for k, v in _cache.items() if v[0] <= now]:
-                del _cache[stale]
-    return built
+    return _RENDER_CACHE.get_or_compute(key, make, ttl_s=ttl)
 
 
 def _script_mtimes():

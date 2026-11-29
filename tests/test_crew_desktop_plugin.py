@@ -98,5 +98,134 @@ class DesktopPluginTests(unittest.TestCase):
         # this suite also runs on the published tree, so the file being here is the proof that it ships
         self.assertTrue(os.path.isfile(os.path.join(ROOT, "desktop", "plugin.js")))
 
+    def test_watch_blocked_skips_overlapping_and_hidden_ticks(self):
+        """watchBlocked never stacks concurrent /board.json polls while one is in flight or while document.hidden."""
+        probe = r"""
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const [pluginPath, tmp] = process.argv.slice(2);
+globalThis.document = { hidden: false, visibilityState: 'visible', addEventListener() {}, removeEventListener() {} };
+
+fs.writeFileSync(path.join(tmp, 'sdk.mjs'), `
+export const ROUTES_AREA = 'routes', SIDEBAR_NAV_AREA = 'sidebar.nav', PANES_AREA = 'panes';
+export const STATUSBAR_AREAS = { right: 'statusBar.right' };
+export const SESSION_ROW_AREAS = { leading: 'sessionRow.leading', trailing: 'sessionRow.trailing' };
+export const useTheme = () => ({ theme: {}, renderedMode: 'light' });
+export const host = {
+  notify: n => { (globalThis.__toasts = globalThis.__toasts || []).push(n); return n.id; },
+  navigate: () => {}
+};
+`);
+const pluginSrc = fs.readFileSync(pluginPath, 'utf8');
+const knownReact = new Set(['Fragment', 'createContext', 'useContext', 'useEffect', 'useLayoutEffect', 'useMemo', 'useRef', 'useState', 'useCallback', 'useId', 'useSyncExternalStore']);
+for (const m of pluginSrc.matchAll(/import\s*\{([^}]+)\}\s*from\s*['"]react['"]/g)) {
+  for (const part of m[1].split(',')) {
+    const name = part.trim().split(/\s+as\s+/)[0].trim();
+    if (name) knownReact.add(name);
+  }
+}
+const extraExports = [...knownReact]
+  .filter(n => !['Fragment', 'createContext', 'useContext', 'useEffect', 'useLayoutEffect', 'useMemo', 'useRef', 'useState', 'useCallback'].includes(n))
+  .map(n => `export const ${n} = () => undefined;`).join('\n');
+fs.writeFileSync(path.join(tmp, 'react.mjs'), `
+export default {};
+export const Fragment = Symbol('Fragment');
+export const createContext = v => ({ Provider: () => null, _currentValue: v });
+export const useContext = c => c._currentValue;
+export const useEffect = () => {};
+export const useLayoutEffect = () => {};
+export const useMemo = fn => fn();
+export const useRef = v => ({ current: v });
+export const useState = v => [typeof v === 'function' ? v() : v, () => {}];
+export const useCallback = fn => fn;
+${extraExports}
+`);
+fs.writeFileSync(path.join(tmp, 'jsx.mjs'), `
+export const Fragment = Symbol('Fragment');
+export const jsx = () => null;
+export const jsxs = () => null;
+`);
+
+const raw = pluginSrc
+  .replace(/(from )['"]@hermes\/plugin-sdk['"]/g, '$1"./sdk.mjs"')
+  .replace(/(from )['"]react\/jsx-runtime['"]/g, '$1"./jsx.mjs"')
+  .replace(/(from )['"]react['"]/g, '$1"./react.mjs"');
+const modPath = path.join(tmp, 'plugin-watch-probe.mjs');
+fs.writeFileSync(modPath, raw);
+const plugin = (await import(pathToFileURL(modPath).href)).default;
+
+const pending = [];
+let calls = 0;
+const timers = [];
+let disposed = 0;
+plugin.register({
+  registerMany: () => {},
+  setInterval: (fn, ms) => { timers.push({ fn, ms }); return () => { disposed++; }; },
+  onDispose: fn => { globalThis.__dispose = fn; },
+  rest: p => {
+    assert.equal(p, '/board.json');
+    calls++;
+    return new Promise(resolve => pending.push(resolve));
+  }
+});
+
+assert.equal(calls, 1, 'initial watchBlocked poll starts once');
+assert.equal(timers.length, 1, 'one 5s interval registered');
+
+// Fire 3 interval ticks while initial request is still in flight -> zero overlapping requests
+timers[0].fn();
+timers[0].fn();
+timers[0].fn();
+assert.equal(calls, 1, 'in-flight poll suppresses overlapping interval ticks');
+
+// Resolve initial baseline request and let microtasks flush
+pending.shift()({ lanes: [{ key: 'blocked', tiles: [] }] });
+await new Promise(r => setTimeout(r, 10));
+
+// Hidden document (visibilityState === 'hidden') suppresses background ticks
+globalThis.document.hidden = true;
+globalThis.document.visibilityState = 'hidden';
+timers[0].fn();
+await new Promise(r => setTimeout(r, 10));
+assert.equal(calls, 1, 'visibilityState===hidden skips background poll');
+
+// Hidden document override (hidden === true while visibilityState === 'visible') also suppresses ticks
+globalThis.document.hidden = true;
+globalThis.document.visibilityState = 'visible';
+timers[0].fn();
+await new Promise(r => setTimeout(r, 10));
+assert.equal(calls, 1, 'document.hidden===true skips background poll');
+
+// JSDOM default prerender state (visibilityState === 'prerender', hidden === true) is NOT treated as hidden
+globalThis.document.hidden = true;
+globalThis.document.visibilityState = 'prerender';
+timers[0].fn();
+await new Promise(r => setTimeout(r, 10));
+assert.equal(calls, 2, 'prerender document allows poll in JSDOM');
+pending.shift()({ lanes: [{ key: 'blocked', tiles: [] }] });
+await new Promise(r => setTimeout(r, 10));
+
+// Visible document resumes polling and surfaces newly blocked card
+globalThis.document.hidden = false;
+globalThis.document.visibilityState = 'visible';
+timers[0].fn();
+await new Promise(r => setTimeout(r, 10));
+assert.equal(calls, 3, 'visible document resumes polling after prior settled');
+pending.shift()({ lanes: [{ key: 'blocked', tiles: [{ id: 't_blk1', title: 'Stuck', status: 'blocked' }] }] });
+await new Promise(r => setTimeout(r, 10));
+assert.equal((globalThis.__toasts || []).length, 1, 'newly blocked card triggers toast after resume');
+console.log('OK watchBlocked overlap+hidden probe');
+"""
+        with tempfile.TemporaryDirectory(prefix="crew-watch-blocked-") as tmp:
+            probe_file = os.path.join(tmp, "probe.mjs")
+            Path(probe_file).write_text(probe, encoding="utf-8")
+            r = subprocess.run([NODE, probe_file, os.path.join(ROOT, "desktop", "plugin.js"), tmp],
+                               capture_output=True, text=True, timeout=30, encoding="utf-8", errors="replace")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("OK watchBlocked overlap+hidden probe", r.stdout)
+
 if __name__ == "__main__":
     unittest.main()
