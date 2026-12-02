@@ -27,28 +27,18 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 # ---------------------------------------------------------------------------
 # Reviewer Advisory A6: Explicit sibling worktree sys.path isolation & eviction
+# Scoped strictly to setUpClass / addClassCleanup (zero collection-time mutation!)
 # ---------------------------------------------------------------------------
 WT_CREW = Path(__file__).resolve().parents[1]
 WT_ROOT = WT_CREW.parent
 WT_KANBAN = WT_ROOT / "wt-kanban-crew-auto-decompose-guard"
 WT_NERVE = WT_ROOT / "wt-nerve-crew-loop-remediation"
 
-if not WT_KANBAN.is_dir() or not WT_NERVE.is_dir():
-    raise unittest.SkipTest(
-        f"Cross-layer worktrees not present for Task 4.3 E2E: kanban={WT_KANBAN.exists()}, nerve={WT_NERVE.exists()}"
-    )
-
-os.environ["HERMES_GOVERNANCE_AUDIT_DISABLE"] = "1"
-os.environ["HERMES_AGENT_DIR"] = str(WT_KANBAN)
-os.environ["HERMES_AGENT_SRC"] = str(WT_KANBAN)
-os.environ["HERMES_NERVE_PLUGIN_DIR"] = str(WT_NERVE)
-os.environ.setdefault("HERMES_BIN", os.path.join(tempfile.gettempdir(), "hermes-e2e-stub"))
-
-# Evict any modules preloaded from primary checkouts / editable .venv `.pth` before importing
 _EVICT_PREFIXES = (
     "hermes_cli",
     "gateway",
@@ -65,37 +55,45 @@ _EVICT_PREFIXES = (
     "contracts",
     "openspec_gates",
 )
-for _mod_name in list(sys.modules):
-    if any(_mod_name == p or _mod_name.startswith(p + ".") for p in _EVICT_PREFIXES):
-        sys.modules.pop(_mod_name, None)
 
-for _wt_path in (str(WT_KANBAN), str(WT_NERVE), str(WT_CREW), str(WT_CREW / "scripts")):
-    while _wt_path in sys.path:
-        sys.path.remove(_wt_path)
-    sys.path.insert(0, _wt_path)
+# Populated in CrossLayerLoopClosureE2ETests.setUpClass and restored via addClassCleanup
+contracts: Any = None
+crew_card: Any = None
+cc: Any = None
+crew_safety: Any = None
+openspec_gates: Any = None
+kwd: Any = None
+kb: Any = None
+kbc: Any = None
+kanban_decompose: Any = None
+kanban_specify: Any = None
+kanban_triage_guard: Any = None
+hermes_nerve: Any = None
+nerve_cli: Any = None
+nerve_autobind: Any = None
+nerve_hooks: Any = None
+nerve_model: Any = None
+nerve_runtime: Any = None
+nerve_supervisor: Any = None
 
-import contracts  # noqa: E402
-import crew_card  # noqa: E402
-import crew_coordinator as cc  # noqa: E402
-import crew_safety  # noqa: E402
-import openspec_gates  # noqa: E402
-from gateway import kanban_watchers_dispatcher as kwd  # noqa: E402
-from hermes_cli import (  # noqa: E402
-    kanban_db as kb,
-    kanban_db_connect as kbc,
-    kanban_decompose,
-    kanban_specify,
-    kanban_triage_guard,
-)
-import hermes_nerve  # noqa: E402
-import hermes_nerve.cli as nerve_cli  # noqa: E402
-from hermes_nerve.work import (  # noqa: E402
-    autobind as nerve_autobind,
-    hooks as nerve_hooks,
-    nerve as nerve_model,
-    runtime as nerve_runtime,
-    supervisor as nerve_supervisor,
-)
+
+def _restore_cross_layer_process_state(
+    saved_env: dict[str, str],
+    saved_sys_path: list[str],
+    saved_sys_modules: dict[str, Any],
+) -> None:
+    if nerve_runtime is not None:
+        try:
+            nerve_runtime.set_tool_dispatcher(None)
+            nerve_runtime.set_supervisor_for_tests(None, enabled_value=False)
+        except Exception:
+            pass
+    gc.collect()
+    sys.modules.clear()
+    sys.modules.update(saved_sys_modules)
+    sys.path[:] = saved_sys_path
+    os.environ.clear()
+    os.environ.update(saved_env)
 
 
 def _load_crew_plugin():
@@ -107,6 +105,80 @@ def _load_crew_plugin():
 
 
 class CrossLayerLoopClosureE2ETests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        if not WT_KANBAN.is_dir() or not WT_NERVE.is_dir():
+            raise unittest.SkipTest(
+                f"Cross-layer worktrees not present for Task 4.3 E2E: kanban={WT_KANBAN.exists()}, nerve={WT_NERVE.exists()}"
+            )
+
+        saved_env = dict(os.environ)
+        saved_sys_path = list(sys.path)
+        saved_sys_modules = dict(sys.modules)
+        cls.addClassCleanup(_restore_cross_layer_process_state, saved_env, saved_sys_path, saved_sys_modules)
+
+        os.environ["HERMES_GOVERNANCE_AUDIT_DISABLE"] = "1"
+        os.environ["HERMES_AGENT_DIR"] = str(WT_KANBAN)
+        os.environ["HERMES_AGENT_SRC"] = str(WT_KANBAN)
+        os.environ["HERMES_NERVE_PLUGIN_DIR"] = str(WT_NERVE)
+        os.environ.setdefault("HERMES_BIN", os.path.join(tempfile.gettempdir(), "hermes-e2e-stub"))
+
+        for mod_name in list(sys.modules):
+            if any(mod_name == p or mod_name.startswith(p + ".") for p in _EVICT_PREFIXES):
+                sys.modules.pop(mod_name, None)
+
+        for wt_path in (str(WT_KANBAN), str(WT_NERVE), str(WT_CREW), str(WT_CREW / "scripts")):
+            while wt_path in sys.path:
+                sys.path.remove(wt_path)
+            sys.path.insert(0, wt_path)
+
+        global contracts, crew_card, cc, crew_safety, openspec_gates
+        global kwd, kb, kbc, kanban_decompose, kanban_specify, kanban_triage_guard
+        global hermes_nerve, nerve_cli, nerve_autobind, nerve_hooks, nerve_model, nerve_runtime, nerve_supervisor
+
+        import contracts as _contracts
+        import crew_card as _crew_card
+        import crew_coordinator as _cc
+        import crew_safety as _crew_safety
+        import openspec_gates as _openspec_gates
+        from gateway import kanban_watchers_dispatcher as _kwd
+        from hermes_cli import (
+            kanban_db as _kb,
+            kanban_db_connect as _kbc,
+            kanban_decompose as _kanban_decompose,
+            kanban_specify as _kanban_specify,
+            kanban_triage_guard as _kanban_triage_guard,
+        )
+        import hermes_nerve as _hermes_nerve
+        import hermes_nerve.cli as _nerve_cli
+        from hermes_nerve.work import (
+            autobind as _nerve_autobind,
+            hooks as _nerve_hooks,
+            nerve as _nerve_model,
+            runtime as _nerve_runtime,
+            supervisor as _nerve_supervisor,
+        )
+
+        contracts = _contracts
+        crew_card = _crew_card
+        cc = _cc
+        crew_safety = _crew_safety
+        openspec_gates = _openspec_gates
+        kwd = _kwd
+        kb = _kb
+        kbc = _kbc
+        kanban_decompose = _kanban_decompose
+        kanban_specify = _kanban_specify
+        kanban_triage_guard = _kanban_triage_guard
+        hermes_nerve = _hermes_nerve
+        nerve_cli = _nerve_cli
+        nerve_autobind = _nerve_autobind
+        nerve_hooks = _nerve_hooks
+        nerve_model = _nerve_model
+        nerve_runtime = _nerve_runtime
+        nerve_supervisor = _nerve_supervisor
+
     def setUp(self):
         self._saved_env = dict(os.environ)
         self.tmp = Path(tempfile.mkdtemp(prefix="crew-nerve-kanban-e2e-"))
