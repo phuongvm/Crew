@@ -536,12 +536,16 @@ def crew_handoff_hook(user_message=None, session_id=None, **_kw):
 
 
 def _lessons_block(role=None):
-    """The lessons file (scripts/crew_lessons.py) as context: a role's own plus `all`, or just `all` for the intake."""
+    """The lessons file (scripts/crew_lessons.py + shared lessons.jsonl) as context."""
     try:
         mod = _load_script("crew_lessons.py", "crew_lessons_tool")
-        if mod is None:
-            return ""
-        return mod.block(role) if role else mod.intake_block()
+        block_text = (mod.block(role) if role else mod.intake_block()) if mod is not None else ""
+        if block_text:
+            return block_text
+        tool = _card_tool()
+        if tool is not None and hasattr(tool, "lessons_jsonl_block"):
+            return tool.lessons_jsonl_block(role)
+        return ""
     except Exception:  # noqa: BLE001 - no lessons is the old behaviour, never a broken turn
         return ""
 
@@ -662,13 +666,13 @@ ALWAYS_ALLOWED_OVER_BUDGET = {"kanban_block", "kanban_comment", "kanban_show", "
 CLOSE_TOOLS_AFTER_PASS = {"kanban_complete", "kanban_request_review", "kanban_block"}
 VERIFIER_BLOCKED_TOOLS = {
     "write_file", "patch", "skill_manage", "memory", "kanban_create", "kanban_link",
-    "cronjob_manage", "delegate_task", "execute_code", "send_message", "crew_plan",
+    "cronjob_manage", "execute_code", "send_message", "crew_plan",
     "crew_card_create", "crew_stop_card", "crew_worktree_create", "crew_worktree_cleanup",
     "crew_plan_split", "crew_lesson_record", "crew_review_handoff",
 }
 # The coordinator's decision turn (crew_coordinator.py sets CREW_COORDINATOR_TURN) reads and decides; the loop
 # applies the answer. The same write filter as the verifier, plus the verbs that would move the card itself.
-COORDINATOR_TURN_BLOCKED = VERIFIER_BLOCKED_TOOLS | {"kanban_complete", "kanban_block", "kanban_unblock",
+COORDINATOR_TURN_BLOCKED = VERIFIER_BLOCKED_TOOLS | {"delegate_task", "kanban_complete", "kanban_block", "kanban_unblock",
                                                      "kanban_request_review", "kanban_request_changes",
                                                      "crew_plan", "crew_verdict", "crew_progress", "crew_lesson"}
 # Terminal commands that write, move, delete, commit, publish or send. The proof command itself
@@ -679,7 +683,9 @@ VERIFIER_WRITE_RX = re.compile(
     r"merge|rebase|tag|stash|clean|restore|rm|mv)\b|\bcurl\b[^|;]*\s(-X\s*(POST|PUT|PATCH|DELETE)|"
     r"--data|-d\s|-F\s|--upload-file|-T\s)|\bwget\b[^|;]*--post|\b(ssh|scp|rsync|sendmail|mail|mutt)\b|"
     r"\bhermes\b[^|;]*\b(send|config\s+set|kanban\s+(create|complete|edit|assign|archive|link))\b|"
-    r"\bsystemctl\b|\bkill\b|\bpip\b|\bnpm\b|\bapt\b|\bsudo\b|\bsqlite3\b|\b(?:python3?|python)\s+-c\b")
+    r"\bsystemctl\b|\bkill\b|\bpip\b|\bnpm\b(?!\s+(?:--silent\s+|-s\s+)?(?:test\b|run(?:-script)?\s+test\b))|"
+    r"\bapt\b|\bsudo\b|\bsqlite3\b|\b(?:python3?|python(?:\.exe)?)\s+-c\b|"
+    r"(?i:\b(?:Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Copy-Item|Move-Item|Clear-Content)\b)")
 
 
 # Direct board/consent writes a role agent must never make from its own shell: the sqlite3 CLI, or anything
@@ -732,23 +738,119 @@ def _board_write_attempt(tool_name, args):
 
 
 # Proof scripts live in a `.crew/` folder and belong to the verifier: a writer never creates or changes one, and the
-# verifier's file tools reach nothing else.
+# verifier's file tools reach only `.crew/**`, review/receipt artifacts, `agent_share.md`, or safe card `Artifact:` paths.
 CREW_DIR_RX = re.compile(r"(?:^|[\s'\"=/\\])\.crew(?:[/\\]|$)")
 PATCH_FILE_RX = re.compile(r"^\*\*\* (?:Update|Add|Delete|Move to)[^:\n]*:\s*(.+)$", re.M)
 FILE_WRITE_TOOLS = ("write_file", "patch")
+
+_VERIFIER_SOURCE_EXTS = frozenset({
+    ".py", ".ts", ".tsx", ".js", ".mjs", ".cjs", ".jsx", ".rs", ".go", ".ps1", ".sh", ".bash",
+    ".bat", ".cmd", ".c", ".cc", ".cpp", ".h", ".hpp", ".java", ".kt", ".rb", ".php", ".cs", ".swift",
+})
+_VERIFIER_MANIFEST_BASENAMES = frozenset({
+    "pyproject.toml", "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
+    "uv.lock", "cargo.toml", "cargo.lock", "config.yaml",
+})
+_VERIFIER_OPENSPEC_DENY_RX = re.compile(
+    r"(?:^|/)openspec/(?:specs/|changes/[^/]+/(?:proposal|design|tasks)\.md$|changes/[^/]+/specs/)",
+    re.I,
+)
+_VERIFIER_REVIEW_ALLOW_RX = re.compile(
+    r"(?:^|/)(?:reviews/findings-[^/]+\.md|review-[^/]+\.md|agent_share\.md)$",
+    re.I,
+)
 
 
 def _file_tool_paths(args):
     """The paths a file tool call targets, with Windows backslashes read as slashes so the path guards
     (CREW_PROFILE_CONFIG_RX, CREW_DIR_RX) see C:\\x\\profiles\\crew-w\\config.yaml exactly like the POSIX form."""
-    found = [str(args.get("path") or "")] + PATCH_FILE_RX.findall(str(args.get("patch") or ""))
+    found = [str(args.get("path") or args.get("file_path") or "")] + PATCH_FILE_RX.findall(str(args.get("patch") or ""))
     return [p.replace("\\", "/") for p in found if p.strip()]
 
 
-def _only_crew_dir(args):
-    """A file tool call whose every target is under `.crew/`: the one write the verifier has."""
-    paths = _file_tool_paths(args if isinstance(args, dict) else {})
-    return bool(paths) and all(CREW_DIR_RX.search(p) for p in paths)
+def _verifier_card_artifact_candidates(card_body):
+    """Normalized path candidates declared in `card_body`'s `Artifact:` field (plus `Lands at:` joined forms)."""
+    if not card_body:
+        return set()
+    try:
+        try:
+            from . import contracts as cmod
+        except ImportError:
+            if HERE not in sys.path:
+                sys.path.insert(0, HERE)
+            import contracts as cmod
+        tool = _card_tool()
+        raw_art = (tool.field(card_body, "Artifact") if tool is not None else "") or ""
+        raw_lands = (tool.field(card_body, "Lands at") if tool is not None else "") or ""
+        concrete, _prose = cmod.parse_artifact_paths(raw_art)
+    except Exception:  # noqa: BLE001
+        return set()
+    lands_norm = str(raw_lands or "").strip().strip("`'\"").replace("\\", "/").rstrip("/")
+    out = set()
+    for p in concrete:
+        pn = p.replace("\\", "/").strip().rstrip("/")
+        if not pn:
+            continue
+        out.add(os.path.normcase(pn) if os.name == "nt" else pn)
+        if lands_norm and not re.match(r"^(?:[A-Za-z]:/|/)", pn):
+            joined = f"{lands_norm}/{pn.lstrip('./')}"
+            out.add(os.path.normcase(joined) if os.name == "nt" else joined)
+    return out
+
+
+def _is_verifier_hard_denied(norm_path, *, in_crew_dir):
+    segs = [s for s in norm_path.split("/") if s]
+    if not segs or ".." in segs:
+        return True
+    lower_segs = [s.lower() for s in segs]
+    base_low = lower_segs[-1]
+    if base_low in _VERIFIER_MANIFEST_BASENAMES:
+        return True
+    if base_low == "dockerfile" or base_low.startswith("dockerfile.") or base_low.endswith(".dockerfile"):
+        return True
+    for idx in range(len(lower_segs) - 1):
+        if lower_segs[idx] == ".github" and lower_segs[idx + 1] == "workflows":
+            return True
+    if _VERIFIER_OPENSPEC_DENY_RX.search(norm_path):
+        return True
+    if not in_crew_dir:
+        _, ext = os.path.splitext(base_low)
+        if ext in _VERIFIER_SOURCE_EXTS:
+            return True
+    return False
+
+
+def _verifier_allowed_write(args, *, card_body=""):
+    """Safe verifier file-write fence: permits `.crew/**`, reviews/receipts/`agent_share.md`, and safe card-declared
+    `Artifact:` paths while hard-blocking source outside `.crew/`, build/CI manifests, OpenSpec specs/plans,
+    `config.yaml`, `..` traversal, and `BOARD_WRITE_FILE_RX`."""
+    args_dict = args if isinstance(args, dict) else {}
+    if _board_write_attempt("write_file", args_dict):
+        return False
+    paths = _file_tool_paths(args_dict)
+    if not paths:
+        return False
+    declared = _verifier_card_artifact_candidates(card_body)
+    for raw_p in paths:
+        p = raw_p.strip().replace("\\", "/")
+        segs = [s for s in p.split("/") if s]
+        if not segs or ".." in segs:
+            return False
+        in_crew = any(s == ".crew" for s in segs[:-1])
+        if _is_verifier_hard_denied(p, in_crew_dir=in_crew):
+            return False
+        if in_crew:
+            continue
+        if _VERIFIER_REVIEW_ALLOW_RX.search(p):
+            continue
+        if any(s.lower().endswith("-receipts") for s in segs[:-1]):
+            continue
+        norm_cmp = p.rstrip("/")
+        key_cmp = os.path.normcase(norm_cmp) if os.name == "nt" else norm_cmp
+        if key_cmp in declared:
+            continue
+        return False
+    return True
 
 
 def _writes_crew_dir(tool_name, args):
@@ -787,9 +889,20 @@ def _crew_role():
     return _ROLE
 
 
+def shared_crew_home():
+    """Canonical shared Crew home across all specialist profiles (`<root_HERMES_HOME>/crew` or `CREW_SHARED_HOME`)."""
+    override = (os.environ.get("CREW_SHARED_HOME") or "").strip()
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    h = os.path.abspath(HOME)
+    if os.path.basename(os.path.dirname(h)) == "profiles":
+        h = os.path.dirname(os.path.dirname(h))
+    return os.path.join(h, "crew")
+
+
 def _budget_file(card):
     safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(card))
-    return os.path.join(HOME, "crew", "budget", safe + ".json")
+    return os.path.join(shared_crew_home(), "budget", safe + ".json")
 
 
 def _card_budget(card):
@@ -1476,10 +1589,13 @@ def crew_tool_guard(tool_name=None, args=None, **kwargs):
                     "crew budget exhausted for card %s (%d of %d tokens). Hard stop." % (card, used, budget),
                     "needs_input", "Needs you: budget exhausted")}
     if role == "verifier":
-        if tool_name in VERIFIER_BLOCKED_TOOLS and not (tool_name in FILE_WRITE_TOOLS and _only_crew_dir(args)):
+        if tool_name in VERIFIER_BLOCKED_TOOLS and not (
+            tool_name in FILE_WRITE_TOOLS and _verifier_allowed_write(args, card_body=_card_body(card))
+        ):
             return {"action": "block",
-                    "message": "verifier has no write/send tools (%s) outside .crew/. Judge the artifact; never fix it; "
-                               "the proof script is the one file you write, under .crew/." % tool_name}
+                    "message": "verifier has no write/send tools (%s) outside .crew/, review/receipt artifacts, "
+                               "agent_share.md, or safe card-declared Artifact paths. Judge the artifact; never fix "
+                               "production source, manifests, or OpenSpec plans." % tool_name}
         if tool_name == "terminal":
             cmd = str((args or {}).get("command") or "")
             if VERIFIER_WRITE_RX.search(cmd):

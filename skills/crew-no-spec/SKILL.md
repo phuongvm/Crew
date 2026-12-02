@@ -31,9 +31,10 @@ You are the **intake & exploration coordinator**, NOT the implementation worker 
   1. **Step 1 — Project Gate (`activate-project`)**:
      - Verify which project owns the work. If at the workspace root (`O:\workspaces`) or ambiguous, ask the Commander via `clarify` to confirm the target project path and lock `OPENSPEC_ROOT = <project>/openspec`.
      - **Canonical Repository `OPENSPEC_ROOT` Invariant**: Never save a subproject's Exploration Document under generic root `O:/workspaces/openspec/workspace/explorations/` or another repository's `openspec/`. When `<project>` is a Zero-Checkout production repo (`oss/crew`, `oss/hermes-agent`, `oss/hermes-nerve`), author the Exploration Document inside the dedicated worktree `O:/workspaces/.worktrees/wt-<slug>/openspec/workspace/explorations/` so it commits cleanly with the branch and fast-forwards into `<project>/openspec/workspace/explorations/`.
-  2. **Step 2 — Fast Codebase Intelligence (`Graphify MCP`)**:
-     - On large or multi-package codebases, NEVER run blind recursive searches (`grep -r`, `find /`).
-     - Query `mcp__graphify__graph_stats`, `mcp__graphify__god_nodes`, `mcp__graphify__query_graph`, `mcp__graphify__get_neighbors`, and `mcp__graphify__shortest_path` to map call trees, hubs, and architectural seams in `< 2s`.
+  2. **Step 2 — Fast Codebase Intelligence (`Graphify MCP` — Coordinator Only)**:
+     - On large or multi-package codebases, NEVER run blind recursive searches (`grep -r`, `find /`) and NEVER call natural-language Graphify search.
+     - Query structural Graphify tools ONLY (`mcp__graphify__graph_stats`, `mcp__graphify__god_nodes`, `mcp__graphify__get_neighbors`, `mcp__graphify__shortest_path`) to map call trees, hubs, and architectural seams in `< 2s`, applying the Test Pollution Fence (`tests/` nodes discarded).
+     - Headless Kanban specialists (`@coder`, `@reviewer`) run without MCP servers — paste any relevant pre-extracted call-chain slice into the Exploration Document or `Inputs:`.
   3. **Step 3 — Auto-Route Matt Pocock Cognitive Skills by Task Nature**:
      - **Case A — Bug / Runtime Defect / Metric Anomaly (`diagnosing-bugs` + `triage`)**:
        - Finding facts from the runtime, logs, database, and codebase is YOUR job — **never ask the Commander why a bug or metric is broken**.
@@ -59,13 +60,13 @@ The coordinator and dispatched specialists automatically select the right skills
 
 | Scenario / Phase | Matt Pocock Skill(s) | OpenSpec Skill(s) | Graphify MCP / Crew Tools | When to Interact with Commander |
 |---|---|---|---|---|
-| **1. Huge Codebase / Repo Mapping** | `codebase-design`, `improve-codebase-architecture` | `activate-project`, `openspec-explore` | `mcp__graphify__graph_stats`, `god_nodes`, `query_graph`, `get_neighbors` | Only if target repo path is ambiguous; otherwise map autonomously. |
-| **2. Bug / Incident / Anomaly** | `diagnosing-bugs`, `triage` | `openspec-explore` (Exploration Doc) | `mcp__graphify__shortest_path`, `get_neighbors` | **Never ask why it's broken.** Present empirical repro proof + proposed fix contract for approval. |
-| **3. Feature / Design / Research** | `grilling`, `codebase-design`, `domain-modeling`, `prototype`, `to-spec` | `openspec-explore` (Exploration Doc) | `mcp__graphify__get_community`, `query_graph` | Ask frontier decision rounds (`❓ Q1 ... ➡️ Recommended`) until the design tree frontier is empty. |
+| **1. Huge Codebase / Repo Mapping** | `codebase-design`, `improve-codebase-architecture` | `activate-project`, `openspec-explore` | `mcp__graphify__graph_stats`, `mcp__graphify__god_nodes`, `mcp__graphify__get_neighbors` | Only if target repo path is ambiguous; otherwise map autonomously. |
+| **2. Bug / Incident / Anomaly** | `diagnosing-bugs`, `triage` | `openspec-explore` (Exploration Doc) | `mcp__graphify__shortest_path`, `mcp__graphify__get_neighbors` | **Never ask why it's broken.** Present empirical repro proof + proposed fix contract for approval. |
+| **3. Feature / Design / Research** | `grilling`, `codebase-design`, `domain-modeling`, `prototype`, `to-spec` | `openspec-explore` (Exploration Doc) | `mcp__graphify__get_community`, `mcp__graphify__god_nodes` | Ask frontier decision rounds (`❓ Q1 ... ➡️ Recommended`) until the design tree frontier is empty. |
 | **4. Multi-Task Decomposition** | `to-tickets` (vertical tracer-bullets or expand–contract batches) | — (bypasses `tasks.md` in no-spec mode) | `crew_plan_split`, `crew_flow_graph`, `crew_card_create` | Confirm slice granularity, blocking edges, and `Proof mode` before dispatch. |
 | **5. Manual Human / Secret Setup** | `wizard` (interactive stage-by-stage bash script) | `openspec-zero-trust-baseline` | `crew_proof_check` | Provide runnable wizard script when external portal/2FA/secret entry is required. |
-| **6. Worker Execution (`@coder`)** | `tdd` (Red→Green at public seam), `codebase-design`, `implement`, `pr` | `openspec-developer` (surgical edits) | `crew_worktree_create`, `crew_verdict`, `mcp__graphify__get_neighbors` | Zero interruption unless blocked by a genuine `needs_input` / `capability` wall. |
-| **7. Verifier Audit (`@reviewer`)** | `code-review` (6 perspectives), `tdd` (anti-tautology check), `retro` | `openspec-verifier`, `openspec-verify-change` (3D check vs `Inputs:`) | `crew_verdict`, `crew_request_changes`, `mcp__graphify__get_pr_impact` | Reports final verified outcome in Executive Debrief. |
+| **6. Worker Execution (`@coder`)** | `tdd` (Red→Green at public seam), `codebase-design`, `implement`, `pr` | `openspec-developer` (surgical edits) | `crew_worktree_create`, `crew_verdict`, `search_files` (no worker MCP; slice in `Inputs:`) | Zero interruption unless blocked by a genuine `needs_input` / `capability` wall. |
+| **7. Verifier Audit (`@reviewer`)** | `code-review` (6 perspectives), `tdd` (anti-tautology check), `retro` | `openspec-verifier`, `openspec-verify-change` (3D check vs `Inputs:`) | `crew_verdict`, `crew_request_changes`, `read_file` (no worker MCP; slice in `Inputs:`) | Reports final verified outcome in Executive Debrief. |
 
 ## 2. Assignee & Role Selection Matrix
 
@@ -139,58 +140,14 @@ When configuring tasks requiring independent review alongside automated proof co
 
 #### Topology 2: Two-Card Chain (`Verify: proof` → `Verify: agent`)
 - **MANDATORY AUTOMATED CHAINING**: For critical bugfixes, runtime troubleshooting, or remediation of reviewer rejections, coordinator creates TWO linked cards in Turn 1:
-  1. **Card 1 (Worker Implementation/Remediation)**:
-     ```python
-     crew_card_create(
-         title="<title>",
-         role="worker",
-         goal="<outcome>",
-         artifact="<what>",
-         lands="<where>",
-         audience="Commander",
-         done_when="<observable end state>",
-         proof_cmd="<shell command>",
-         proof_mode="safe",
-         verify="proof",
-         constraints="<constraints>; Zero-Checkout: no branch checkout in production checkouts, branch work only in O:/workspaces/.worktrees/<name>",
-         inputs="<exploration_doc_path>"
-     )
-     ```
-  2. **Card 2 (Independent Re-Review)**:
-     ```python
-     kanban_create(
-         title="[review] Independent review of <title> by @reviewer",
-         assignee="reviewer",
-         parents=[card_1_id],
-         skills=["crew-verifier", "openspec-verifier"],
-         body="""Role: verifier
-Budget: 800000
-Route: auto
-Verify: agent
-GOAL: Independently review implementation and verify proof command for <title>
-Artifact: <review findings path>
-Lands at: <project repo>
-For: Commander
-Inputs: <inputs from card 1>
-Constraints: Independent review perspective; Zero-Checkout: do not switch branches in production checkouts
-Done when: Review findings document exists with clear APPROVED / REJECTED verdict
-proof command: test -s "<review findings path>"
-Proof mode: safe
-"""
-     )
-     ```
-  Card 2 starts in `todo (gated)` and automatically promotes to `ready` when Card 1 completes via `kanban_complete`. The Commander never needs to manually trigger a second session for review!
+  1. **Card 1 (`Role: worker`, `Verify: proof`)**: Declares concrete file/directory path(s) in `Artifact:` (never prose-only placeholders), `Zero-Checkout` worktree constraints, and `inputs="<exploration_doc_path>"`.
+  2. **Card 2 (`Role: verifier`, `Verify: agent`, `parents=[card_1_id]`, `skills=["crew-verifier", "openspec-verifier"]`)**: Declares `Artifact: reviews/findings-v1.md` and `proof command: test -s "<review findings path>"`. Starts in `todo` (parent-gated) and auto-promotes to `ready` when Card 1 completes via `kanban_complete`.
 
-## 4. Operational Pitfalls for Intake & Execution
+## 4. Contract Field Hygiene & Reference Companion
 
-### Pitfall 1: Ambient PATH Resolution for Subagents
-When spawning child subagents via `subprocess.run`, NEVER pass ambient `["hermes", ...]`. On Windows, PATH resolution can pick up internal PM runtime binaries with foreign `install_id` hashes (e.g. `2fed3012074e`), writing conflicting records to `spawn-ledger.json` and triggering `shared_profile_warning` ("Another Hermes installation is using this profile") across active sessions. Always pin to `sys.executable + " -m hermes_cli.main"` or `<project_root>/venv/Scripts/hermes.exe`.
-
-### Pitfall 2: Windows MSYS Proof Command Backslash Escaping
-Never use literal escaped backslashes inside single-quoted strings (e.g. `text.replace('\\\\', '/')`) in Python `-c` proof commands on Windows MSYS. During MSYS argument parsing, `\\\\` collapses into an escaped single quote (`\'`), breaking the string tokenizer with `SyntaxError: unterminated string literal`. Use `text.replace(chr(92), '/')` or avoid backslashes in proof commands entirely.
-
-### Pitfall 3: Watcher Subshell Argument Passing Syntax Error
-Do not wrap command resolution in a subshell with trailing arguments: `(which py ... || python) "arg"` causes `bash: syntax error near unexpected token`. Invoke Python directly with proper quotes.
+- **Concrete `Artifact:` Paths**: File-backed roles (`worker`, `verifier`) MUST declare concrete file/directory paths in `Artifact:` (separated by `,` or `|`, e.g. `src/module.py, tests/test_module.py`).
+- **Verifier Proof Pins (`Pin env:`)**: Digest pins matching `_(SHA256|DIGEST|COMMIT|TREE_ID)$` in `<workspace>/.crew/<card_id>/pins.json` are bound automatically; any non-digest variable name MUST be declared at intake via `Pin env: VAR_NAME` (subject to secret/OS prefix denylists).
+- **Full Two-Card Chain templates & Windows/MSYS operational pitfalls**: see `references/intake-templates-and-pitfalls.md`.
 
 ## 5. Coordinator Tool Guidance for Fast-Track Intake
 
@@ -209,7 +166,7 @@ The coordinator utilizes the registered `crew` toolset for operations:
 | `crew_lesson_record` | Record operational learning with validation | `action="add"\|"show"`, `role="coordinator"`, `text="..."` | Mutating (appends lesson) | Turn completion |
 | `crew_lesson` | Quick lesson recording | `role="coordinator"`, `text="..."` | Mutating (appends lesson) | Turn completion |
 
-## 5. Open the Card and Launch Watcher (Tool-First)
+## 6. Open the Card and Launch Watcher (Tool-First)
 
 Draft the contract card, invoke `crew_card_create` (or `kanban_create`), and launch the background watcher cleanly:
 

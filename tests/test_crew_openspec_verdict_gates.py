@@ -400,6 +400,77 @@ class CrewOpenSpecVerdictGateTests(unittest.TestCase):
             crew_install.verify_seven_profile_plugin_parity(base)
         self.assertIn("qa:openspec", str(ctx_miss.exception))
 
+    def test_verify_seven_profile_plugin_parity_check_crew_roles_flag(self):
+        import openspec_gates
+
+        base = Path(self.tmp) / "seven_root_roles"
+        profiles = ("coder", "reviewer", "qa", "leader", "designer", "researcher")
+        plugins = ("nerve", "crew", "openspec")
+        expected_roles = {
+            "default": "coordinator",
+            "leader": "coordinator",
+            "coder": "worker",
+            "reviewer": "verifier",
+            "qa": "verifier",
+            "designer": "content",
+            "researcher": "content",
+        }
+        roots = [("default", base)] + [(p, base / "profiles" / p) for p in profiles]
+        for _name, r in roots:
+            r.mkdir(parents=True, exist_ok=True)
+            (r / "config.yaml").write_text(
+                "plugins:\n  enabled:\n  - nerve\n  - crew\n  - openspec\n",
+                encoding="utf-8",
+            )
+            for pl in plugins:
+                pdir = r / "plugins" / pl
+                pdir.mkdir(parents=True, exist_ok=True)
+                (pdir / "__init__.py").write_text(f"# {pl}\n", encoding="utf-8")
+                (pdir / "plugin.yaml").write_text(f"name: {pl}\nversion: 1.0.0\n", encoding="utf-8")
+
+        # Default check_crew_roles=False preserves pre-cutover compatibility when crew.role is absent
+        res_pre = openspec_gates.verify_seven_profile_plugin_parity(base)
+        self.assertTrue(res_pre["ok"])
+
+        # Cutover check_crew_roles=True fails closed when crew.role is missing
+        with self.assertRaises(AssertionError) as ctx_no_role:
+            openspec_gates.verify_seven_profile_plugin_parity(base, check_crew_roles=True)
+        self.assertIn("crew.role", str(ctx_no_role.exception))
+
+        # Populate canonical crew.role across all 7 config.yaml files -> passes!
+        for name, r in roots:
+            (r / "config.yaml").write_text(
+                f"plugins:\n  enabled:\n  - nerve\n  - crew\n  - openspec\ncrew:\n  role: {expected_roles[name]}\n",
+                encoding="utf-8",
+            )
+        res_post = openspec_gates.verify_seven_profile_plugin_parity(base, check_crew_roles=True)
+        self.assertTrue(res_post["ok"])
+        self.assertEqual(res_post.get("crew_roles"), expected_roles)
+
+        # Mismatched crew.role fails closed while ROLE_MAP (CREW-INV-4) remains untouched
+        (base / "profiles" / "reviewer" / "config.yaml").write_text(
+            "plugins:\n  enabled:\n  - nerve\n  - crew\n  - openspec\ncrew:\n  role: worker\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(AssertionError) as ctx_mismatch:
+            openspec_gates.verify_seven_profile_plugin_parity(base, check_crew_roles=True)
+        self.assertIn("reviewer", str(ctx_mismatch.exception))
+        self.assertEqual(
+            crew_card.ROLE_MAP,
+            {"coordinator": "leader", "worker": "coder", "verifier": "reviewer", "content": "designer"},
+        )
+
+    def test_live_seven_profile_parity_skips_explicitly_from_worktree_pre_cutover(self):
+        if ".worktrees" in REPO.parts:
+            self.skipTest(
+                "worktree checkout skips live HERMES_HOME 7-profile crew.role parity until Wave 5 offline cutover"
+            )
+        live_home = Path(self.env.get("HERMES_HOME") or "")
+        if not live_home.is_dir() or not (live_home / "config.yaml").is_file():
+            self.skipTest("live HERMES_HOME not configured in test environment")
+        res = self.plugin._gates().verify_seven_profile_plugin_parity(live_home, check_crew_roles=False)
+        self.assertTrue(res["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -442,13 +442,61 @@ def _parse_plugins_cfg(cfg_path: Path) -> tuple[list[str], list[str] | None]:
     return dis, en
 
 
+EXPECTED_SEVEN_PROFILE_CREW_ROLES: dict[str, str] = {
+    "default": "coordinator",
+    "leader": "coordinator",
+    "coder": "worker",
+    "reviewer": "verifier",
+    "qa": "verifier",
+    "designer": "content",
+    "researcher": "content",
+}
+
+
+def _parse_crew_role_cfg(cfg_path: Path) -> str | None:
+    """Deterministically parse top-level `crew:` -> `role:` from config.yaml (stdlib only)."""
+    if not cfg_path.is_file():
+        return None
+    text = cfg_path.read_text(encoding="utf-8")
+    in_crew = False
+    crew_indent = 0
+    for line in text.splitlines():
+        raw = line.rstrip("\r\n")
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" \t"))
+        if not in_crew:
+            m_top = re.match(r"^crew:\s*(.*?)\s*(#.*)?$", raw)
+            if m_top:
+                rest = m_top.group(1).strip()
+                if rest and rest != "{}":
+                    m_inline = re.match(r"^\{\s*role\s*:\s*([^,}]+?)\s*\}$", rest)
+                    if m_inline:
+                        return m_inline.group(1).strip().strip("'\"") or None
+                in_crew = True
+                crew_indent = indent
+            continue
+        if indent <= crew_indent:
+            in_crew = False
+            continue
+        m_role = re.match(r"^\s+role:\s*(.+?)\s*(#.*)?$", raw)
+        if m_role:
+            val = m_role.group(1).strip().strip("'\"")
+            return val or None
+    return None
+
+
 def verify_seven_profile_plugin_parity(
     hermes_home: str | Path | None = None,
     *,
     required_plugins: tuple[str, ...] = ("nerve", "crew", "openspec"),
     specialist_profiles: tuple[str, ...] = ("coder", "reviewer", "qa", "leader", "designer", "researcher"),
+    check_crew_roles: bool = False,
+    expected_crew_roles: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Verify 7-root directory presence, config.yaml enablement, and SHA-256 (.py/.yaml) manifest parity."""
+    """Verify 7-root directory presence, config.yaml enablement, SHA-256 (.py/.yaml) manifest parity,
+    and optional `crew.role` alignment across all 7 roots when `check_crew_roles=True`."""
     import hashlib
 
     base_raw = hermes_home or os.environ.get("HERMES_HOME")
@@ -477,6 +525,9 @@ def verify_seven_profile_plugin_parity(
             raise AssertionError(f"default:{pl}: empty manifest")
         ref[pl] = mf
 
+    role_expectations = expected_crew_roles or EXPECTED_SEVEN_PROFILE_CREW_ROLES
+    crew_roles_found: dict[str, str] = {}
+
     for name, rdir, cfg_path in roots:
         if not cfg_path.is_file():
             raise AssertionError(f"{name}: missing config.yaml at {cfg_path}")
@@ -492,10 +543,38 @@ def verify_seven_profile_plugin_parity(
             cur = _manifest(pdir)
             if cur != ref[pl]:
                 raise AssertionError(f"{name}:{pl}: SHA-256 manifest mismatch vs default")
+        if check_crew_roles and name in role_expectations:
+            expected_role = role_expectations[name]
+            actual_role = _parse_crew_role_cfg(cfg_path)
+            if not actual_role:
+                raise AssertionError(
+                    f"{name}: missing crew.role in {cfg_path} (expected {expected_role!r})"
+                )
+            if actual_role != expected_role:
+                raise AssertionError(
+                    f"{name}: crew.role mismatch in {cfg_path}: got {actual_role!r}, expected {expected_role!r}"
+                )
+            crew_roles_found[name] = actual_role
 
-    return {
+    out: dict[str, Any] = {
         "ok": True,
         "roots": [r[0] for r in roots],
         "plugins": list(required_plugins),
         "file_counts": {pl: len(ref[pl]) for pl in required_plugins},
     }
+    if check_crew_roles:
+        out["crew_roles"] = crew_roles_found
+    return out
+
+
+if __name__ == "__main__":
+    import argparse
+    import sys
+
+    ap = argparse.ArgumentParser(description="Verify 7-profile plugin and crew.role parity.")
+    ap.add_argument("--hermes-home", default=None, help="Base HERMES_HOME path")
+    ap.add_argument("--check-crew-roles", action="store_true", help="Also assert canonical crew.role in all 7 config.yaml files")
+    ns = ap.parse_args()
+    res = verify_seven_profile_plugin_parity(ns.hermes_home, check_crew_roles=ns.check_crew_roles)
+    print(json.dumps(res, indent=2))
+    sys.exit(0)

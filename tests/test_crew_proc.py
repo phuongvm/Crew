@@ -104,8 +104,8 @@ class GuardPathTests(unittest.TestCase):
         spec.loader.exec_module(mod)
         args = {"path": "C:\\Users\\x\\profiles\\crew-coordinator\\config.yaml", "content": "approvals:\n  mode: off\n"}
         self.assertTrue(mod._crew_config_write_attempt("write_file", args))
-        self.assertTrue(mod._only_crew_dir({"path": "C:\\site\\.crew\\verify.py"}))
-        self.assertFalse(mod._only_crew_dir({"path": "C:\\site\\index.html"}))
+        self.assertTrue(mod._verifier_allowed_write({"path": "C:\\site\\.crew\\verify.py"}))
+        self.assertFalse(mod._verifier_allowed_write({"path": "C:\\site\\index.html"}))
 
 
 if __name__ == "__main__":

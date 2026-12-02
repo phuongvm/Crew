@@ -1425,21 +1425,55 @@ def skill_names():
     return sorted(set(names))
 
 
+def skill_reference_rels(skill_name):
+    """Sorted `references/<file>.md` paths shipped inside `skills/<skill_name>/`."""
+    ref_dir = os.path.join(_src("skills/%s" % skill_name), "references")
+    if not os.path.isdir(ref_dir):
+        return []
+    return sorted(
+        "references/%s" % fn
+        for fn in os.listdir(ref_dir)
+        if fn.endswith(".md") and os.path.isfile(os.path.join(ref_dir, fn))
+    )
+
+
+def skill_bundle_rels(skill_name):
+    """`SKILL.md` plus every `references/*.md` shipped inside `skills/<skill_name>/`."""
+    return ["SKILL.md"] + skill_reference_rels(skill_name)
+
+
 def step_skills(profile_home, apply):
-    """Install every skill the package ships into <profile>/skills/crew/<name>/, so the
-    role skills resolve on a fresh install with no shared skills folder configured."""
+    """Install every skill the package ships (including `references/*.md`) into <profile>/skills/crew/<name>/,
+    so the role skills and their references resolve on a fresh install with no shared skills folder configured."""
     names = skill_names()
     dst_root = os.path.join(profile_home, "skills", "crew")
-    stale = [n for n in names
-             if not _same(_src("skills/%s/SKILL.md" % n), os.path.join(dst_root, n, "SKILL.md"))]
+    stale = []
+    for n in names:
+        rels = skill_bundle_rels(n)
+        extra_refs_dir = os.path.join(dst_root, n, "references")
+        extra_refs = (
+            [fn for fn in os.listdir(extra_refs_dir) if fn.endswith(".md") and ("references/%s" % fn) not in rels]
+            if os.path.isdir(extra_refs_dir)
+            else []
+        )
+        if extra_refs or any(not _same(_src("skills/%s/%s" % (n, r)), os.path.join(dst_root, n, r)) for r in rels):
+            stale.append(n)
     if not stale:
         return "OK", "skills %s (up to date)" % ", ".join(names)
     if not apply:
         return "CHANGED", "skills -> install %s into %s" % (", ".join(stale), dst_root)
     for n in stale:
         d = os.path.join(dst_root, n)
-        os.makedirs(d, exist_ok=True)
-        shutil.copy2(_src("skills/%s/SKILL.md" % n), os.path.join(d, "SKILL.md"))
+        rels = skill_bundle_rels(n)
+        for r in rels:
+            dst_file = os.path.join(d, r)
+            os.makedirs(os.path.dirname(dst_file), exist_ok=True)
+            shutil.copy2(_src("skills/%s/%s" % (n, r)), dst_file)
+        extra_refs_dir = os.path.join(d, "references")
+        if os.path.isdir(extra_refs_dir):
+            for fn in list(os.listdir(extra_refs_dir)):
+                if fn.endswith(".md") and ("references/%s" % fn) not in rels:
+                    os.remove(os.path.join(extra_refs_dir, fn))
     return "CHANGED", "skills %s installed into %s" % (", ".join(stale), dst_root)
 
 
@@ -1728,9 +1762,19 @@ def _use_roles(overlay=None, name="default", record=None):
             or shipped or "Crew %s: %s" % (role, str(r.get("purpose") or "").strip())
     ROLE_ORDER, ROLE_FILES, ROLE_DESCS = order, files, descs
     ROLE_KINDS = {str(r["name"]).strip(): crew_card._role_kind(r) for r in entries}
-    base = _PLUGIN_BASE_FILES
-    at = base.index("skills/crew-verifier/SKILL.md") + 1
-    PLUGIN_FILES = base[:at] + ["skills/crew-role-%s/SKILL.md" % w for w in writers] + base[at:]
+    base = []
+    for entry in _PLUGIN_BASE_FILES:
+        base.append(entry)
+        if entry.startswith("skills/") and entry.endswith("/SKILL.md"):
+            sk_name = entry.split("/")[1]
+            base.extend("skills/%s/%s" % (sk_name, r) for r in skill_reference_rels(sk_name))
+    verifier_tail = "skills/crew-verifier/" + (skill_reference_rels("crew-verifier")[-1] if skill_reference_rels("crew-verifier") else "SKILL.md")
+    at = base.index(verifier_tail) + 1
+    writer_entries = []
+    for w in writers:
+        sk_name = "crew-role-%s" % w
+        writer_entries.extend("skills/%s/%s" % (sk_name, r) for r in skill_bundle_rels(sk_name))
+    PLUGIN_FILES = base[:at] + writer_entries + base[at:]
 
 
 _use_roles(None)
@@ -2154,22 +2198,35 @@ def parity_homes(profile_home, prefix, no_profiles):
 
 
 def _parity_compare(crew_parity_check, name, home):
-    """crew_parity_check.compare for one profile. With a lineup in force the role files come from its overlay, so the
-    shipped files are compared in two groups: the package's against the package, the overlay's against the overlay."""
+    """crew_parity_check.compare for one profile (plus `<home>/skills/crew/<name>/references/*.md`). With a lineup in
+    force the role files come from its overlay, so the shipped files are compared in two groups: the package's against
+    the package, the overlay's against the overlay."""
     import types
     if not LINEUP_DIR:
-        return crew_parity_check.compare(str(SRC_DIR), [(name, home)], mod=types.SimpleNamespace(
+        total = crew_parity_check.compare(str(SRC_DIR), [(name, home)], mod=types.SimpleNamespace(
             PLUGIN_FILES=PLUGIN_FILES, ROLE_FILES=ROLE_FILES, skill_names=skill_names))
-    total = {"pairs": 0, "mismatches": 0, "missing": 0, "skipped": 0, "detail": []}
-    for root in (str(SRC_DIR), LINEUP_DIR):
-        part = types.SimpleNamespace(
-            PLUGIN_FILES=[r for r in PLUGIN_FILES if _src_root(r) == root],
-            ROLE_FILES=[r for r in ROLE_FILES if _src_root("roles/" + r) == root],
-            skill_names=lambda root=root: [n for n in skill_names() if _src_root("skills/%s/SKILL.md" % n) == root])
-        res = crew_parity_check.compare(root, [(name, home)], mod=part)
-        for key in ("pairs", "mismatches", "missing", "skipped"):
-            total[key] += res[key]
-        total["detail"] += res["detail"]
+    else:
+        total = {"pairs": 0, "mismatches": 0, "missing": 0, "skipped": 0, "detail": []}
+        for root in (str(SRC_DIR), LINEUP_DIR):
+            part = types.SimpleNamespace(
+                PLUGIN_FILES=[r for r in PLUGIN_FILES if _src_root(r) == root],
+                ROLE_FILES=[r for r in ROLE_FILES if _src_root("roles/" + r) == root],
+                skill_names=lambda root=root: [n for n in skill_names() if _src_root("skills/%s/SKILL.md" % n) == root])
+            res = crew_parity_check.compare(root, [(name, home)], mod=part)
+            for key in ("pairs", "mismatches", "missing", "skipped"):
+                total[key] += res[key]
+            total["detail"] += res["detail"]
+    for sk_name in skill_names():
+        for ref_rel in skill_reference_rels(sk_name):
+            src_path = _src("skills/%s/%s" % (sk_name, ref_rel))
+            copy_path = os.path.join(home, "skills", "crew", sk_name, ref_rel)
+            total["pairs"] += 1
+            if not os.path.isfile(copy_path):
+                total["missing"] += 1
+                total["detail"].append({"profile": name, "file": "skills/crew/%s/%s" % (sk_name, ref_rel), "problem": "copy missing"})
+            elif not _same(src_path, copy_path):
+                total["mismatches"] += 1
+                total["detail"].append({"profile": name, "file": "skills/crew/%s/%s" % (sk_name, ref_rel), "problem": "md5 differs"})
     return total
 
 

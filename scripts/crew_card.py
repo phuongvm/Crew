@@ -86,6 +86,79 @@ def base_home():
     return h
 
 
+def shared_crew_home():
+    """Canonical shared Crew home across all specialist profiles (`<root_HERMES_HOME>/crew`, or `CREW_SHARED_HOME`).
+    Preserves CREW-INV-2: Kanban DB resolution delegates solely to `kanban_db()`."""
+    override = (os.environ.get("CREW_SHARED_HOME") or "").strip()
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    return os.path.join(base_home(), "crew")
+
+
+def lessons_path():
+    """Shared JSONL lessons ledger path under `shared_crew_home()`."""
+    return os.path.join(shared_crew_home(), "lessons.jsonl")
+
+
+def append_lesson_jsonl(roles, text):
+    """Append a normalized lesson record to `<shared_crew_home>/lessons.jsonl` (deduplicated, capped at 50 rows)."""
+    clean_text = " ".join(str(text or "").split())
+    if not clean_text:
+        return False
+    role_list = sorted({r.strip().lower() for r in re.split(r"[,\s]+", str(roles or "")) if r.strip()})
+    if "all" in role_list:
+        role_list = ["all"]
+    p = lessons_path()
+    existing = []
+    try:
+        with open(p, encoding="utf-8") as fh:
+            for ln in fh:
+                if not ln.strip():
+                    continue
+                try:
+                    rec = json.loads(ln)
+                    if isinstance(rec, dict):
+                        existing.append(rec)
+                except ValueError:
+                    continue
+    except OSError:
+        existing = []
+    if any(rec.get("roles") == role_list and rec.get("text") == clean_text for rec in existing):
+        return False
+    existing.append({"date": time.strftime("%Y-%m-%d"), "ts": time.time(), "roles": role_list, "text": clean_text})
+    existing = existing[-50:]
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        for rec in existing:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    os.replace(tmp, p)
+    return True
+
+
+def lessons_jsonl_block(role=None):
+    """Fallback `<crew-lessons>` block read from `<shared_crew_home>/lessons.jsonl`."""
+    try:
+        with open(lessons_path(), encoding="utf-8") as fh:
+            rows = [json.loads(ln) for ln in fh if ln.strip()]
+    except (OSError, ValueError):
+        return ""
+    if role:
+        texts = [r.get("text") for r in rows if isinstance(r, dict) and (role in (r.get("roles") or []) or "all" in (r.get("roles") or []))]
+        texts = [t for t in texts if t]
+        if not texts:
+            return ""
+        return (
+            "<crew-lessons>\nLearned on earlier cards; apply them. Record a new one with "
+            "the crew_lesson tool, never by editing a skill.\n%s\n</crew-lessons>"
+            % "\n".join("- " + t for t in texts)
+        )
+    texts = [r.get("text") for r in rows if isinstance(r, dict) and "all" in (r.get("roles") or []) and r.get("text")]
+    if not texts:
+        return ""
+    return "<crew-lessons>\n%s\n</crew-lessons>" % "\n".join("- " + t for t in texts)
+
+
 def current_profile():
     h = os.path.abspath(hermes_home())
     if os.path.basename(os.path.dirname(h)) == "profiles":
@@ -777,19 +850,33 @@ def contract_gaps(c, allow_no_proof=False):
     if taken:
         gaps.append("proof command (its .crew/ script is already card %s's: give this card its own folder, "
                     "<landing folder>/.crew/<YYYYMMDD-HHMMSS>-<slug>/verify.py)" % taken)
+    role_low = str(c.get("role") or "").strip().lower()
+    verify_low = str(c.get("verify") or "").strip().lower()
     for key, label in REQUIRED:
         if key == "proof_cmd" and allow_no_proof:
             continue
-        if not str(c.get(key) or "").strip():
+        val = str(c.get(key) or "").strip()
+        if not val:
             gaps.append(label)
+        elif key == "artifact" and role_low in contracts.FILE_BACKED_ROLES and not (
+            allow_no_proof or verify_low == CLOSEOUT_MODE
+        ):
+            concrete_paths, _prose = contracts.parse_artifact_paths(val)
+            if not concrete_paths:
+                gaps.append(
+                    "Artifact (must name at least one concrete file or directory path such as "
+                    "`src/module.py` or `reviews/findings-v1.md`, separated by `,` or `|`; got prose-only %r)"
+                    % val
+                )
     writers = writer_roles()
-    if str(c.get("role") or "").strip().lower() not in writers + ("verifier", "reviewer"):
+    if role_low not in writers + ("verifier", "reviewer"):
         gaps.append("role (worker, content, or verifier)" if writers == DEFAULT_WRITERS
                     else "role (%s)" % " or ".join(writers))
-    if str(c.get("verify") or "").strip().lower() not in ("",) + VERIFY_MODES + (CLOSEOUT_MODE,):
+    if verify_low not in ("",) + VERIFY_MODES + (CLOSEOUT_MODE,):
         gaps.append("Verify (proof, independent, agent, or dual)")
     if len(str(c.get("inputs") or "")) > INPUTS_MAX:
         gaps.append("Inputs (pasted text over %d characters: ask the owner for a file path instead)" % INPUTS_MAX)
+    gaps.extend(contracts.pin_env_gaps(c.get("pin_env")))
     return gaps
 
 
@@ -920,6 +1007,7 @@ def parse_contract(body):
             elif inside:
                 break
     route, model, provider = parse_route(field(body, "Route"))
+    pin_env_names = contracts.parse_pin_env_names(field(body, "Pin env") or "")
     return {
         "role": (field(body, "Role") or "").strip().lower(),
         "budget": int(re.sub(r"\D", "", budget.group(0))) if budget else None,
@@ -936,13 +1024,14 @@ def parse_contract(body):
         "proof_approved": contract_proof_approved(body),
         "verify": (field(body, "Verify") or "").strip().lower(),
         "units": "|".join(units),
+        "pin_env": ", ".join(pin_env_names),
         "route": route, "model": model, "provider": provider,
     }
 
 
 CONTRACT_KEY_RX = re.compile(
     r"^\s*(?:[-*]\s+)?(?:\#{1,6}\s+)?(?:\*\*|\*|__|_)?\s*"
-    r"(Role|Coordinator|Verifier|Verify|Budget|Origin|Route|GOAL|Artifact|Lands at|For|Constraints|Inputs|Units|"
+    r"(Role|Coordinator|Verifier|Verify|Budget|Origin|Route|Pin env|GOAL|Artifact|Lands at|For|Constraints|Inputs|Units|"
     r"Done when|proof command|Proof mode|Proof approved|Proof script)\s*(?:\*\*|\*|__|_)?\s*:", re.I)
 
 
@@ -983,6 +1072,9 @@ def render_body(c):
         lines.append("Route: %s" % c["route"])
     elif c.get("model") and c.get("provider"):
         lines.append("Route: %s/%s" % (c["model"], c["provider"]))
+    pin_env_names = contracts.parse_pin_env_names(c.get("pin_env"))
+    if pin_env_names:
+        lines.append("Pin env: %s" % ", ".join(pin_env_names))
     lines += [
         "",
         "GOAL: %s" % c["goal"].strip(),
@@ -1517,7 +1609,7 @@ def session_env(get=None):
             "by": current_profile()}
 
 
-def record_origin(card_id, env=None, note="", proof_cmd=None, proof_mode=None, proof_approved=False):
+def record_origin(card_id, env=None, note="", proof_cmd=None, proof_mode=None, proof_approved=False, pin_env=None):
     """Always write down where this card came from - chat or not - so the loop can be closed.
 
     The opening session is recorded even when it is a CLI session with no chat: a card whose origin
@@ -1536,6 +1628,9 @@ def record_origin(card_id, env=None, note="", proof_cmd=None, proof_mode=None, p
         payload["proof_mode"] = proof_mode
     if proof_approved and str(proof_cmd or "").strip():  # the owner's yes to THIS flagged command, by hash
         payload["approved_flagged"] = crew_safety.cmd_hash(proof_cmd)
+    if pin_env is not None:
+        parsed_pins = [k for k in contracts.parse_pin_env_names(pin_env) if contracts.is_denied_pin_env_key(k) is None]
+        payload["pin_env"] = parsed_pins
     return _append_card_event(card_id, "origin", payload)
 
 
@@ -1659,6 +1754,9 @@ def prepare_contract(c, allow_no_proof=False):
     gaps = contract_gaps(c, allow_no_proof)
     if gaps:
         raise ValueError("contract incomplete, missing: " + ", ".join(gaps))
+    c["artifact"] = contracts.normalize_artifact_field(c.get("artifact"), role=c["role"])
+    if c.get("pin_env"):
+        c["pin_env"] = ", ".join(contracts.parse_pin_env_names(c.get("pin_env")))
     if not c.get("budget"):
         c["budget"] = default_budget(c["role"])
     # A worker's first API call already carries the role prompt and the tool list (install.py --check
@@ -1707,7 +1805,7 @@ def finish_card(card_id, c, assignee, env=None, pick=None, pinned=False):
             proof_mode, proof_approved = None, False
     record_origin(card_id, env=env, note=c.get("title") or c.get("goal") or "",
                   proof_cmd=c.get("proof_cmd") or "", proof_mode=proof_mode,
-                  proof_approved=proof_approved)
+                  proof_approved=proof_approved, pin_env=c.get("pin_env") or "")
     if c.get("brief"):
         res["brief_recorded"] = record_brief(card_id, c["brief"], source=c.get("brief_source") or "owner",
                                              origin=c.get("origin"))
@@ -1823,25 +1921,32 @@ def run_plan(spec, dry_run=False, closeout_proof=None):
 
 def verdict_path(card_id):
     safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(card_id))
-    return os.path.join(hermes_home(), "crew", "verdicts", safe + ".jsonl")
+    return os.path.join(shared_crew_home(), "verdicts", safe + ".jsonl")
 
 
 def all_verdicts(card_id):
-    """Every verdict line of a card, oldest first, from the base home and each profile home: the ONE reader.
+    """Every verdict line of a card, oldest first, from shared_crew_home(), base home, and each profile home: the ONE reader.
 
     The verdict log is the only verdict record; the graph, the guard, the coordinator and the close rule
     all read it through here. A line copied into two homes (a symlinked dir) counts once; `ts` is a float
     and `rc` an int; `_home` and `_file` say where the line was found."""
     safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(card_id))
+    candidate_dirs = [(shared_crew_home(), os.path.join(shared_crew_home(), "verdicts"))]
     homes = [base_home()]
     pd = os.path.join(base_home(), "profiles")
     if os.path.isdir(pd):
         homes += [os.path.join(pd, n) for n in sorted(os.listdir(pd))]
-    out, seen = [], set()
     for h in homes:
-        p = os.path.join(h, "crew", "verdicts", safe + ".jsonl")
+        candidate_dirs.append((h, os.path.join(h, "crew", "verdicts")))
+    out, seen, seen_files = [], set(), set()
+    for h, vdir in candidate_dirs:
+        p = os.path.join(vdir, safe + ".jsonl")
         try:
             real = os.path.realpath(p)
+            real_key = os.path.normcase(real)
+            if real_key in seen_files:
+                continue
+            seen_files.add(real_key)
             with open(p, encoding="utf-8") as fh:
                 for line in fh:
                     try:
@@ -1994,6 +2099,32 @@ def proof_snapshot_approved(card_id):
             if d.get("approved_flagged") and _consent_trusts(kind, d)}
 
 
+def confirmed_pin_env(card_id, card_body=""):
+    """Owner-confirmed `Pin env:` variable names for `card_id`: from trusted `origin`/`proof_confirm` snapshot
+    when recorded on the board, falling back to `card_body` only when no snapshot exists yet."""
+    snaps = snapshot_events(card_id) if card_id else []
+    found_snapshot = False
+    confirmed = []
+    for kind, data in snaps:
+        if "pin_env" in data and _consent_trusts(kind, data):
+            found_snapshot = True
+            confirmed = [
+                k for k in contracts.parse_pin_env_names(data.get("pin_env"))
+                if contracts.is_denied_pin_env_key(k) is None
+            ]
+    if found_snapshot:
+        return confirmed
+    if not card_body and card_id:
+        row = card_row(card_id)
+        card_body = row[4] if row else ""
+    if card_body and not snaps:
+        return [
+            k for k in contracts.parse_pin_env_names(field(card_body, "Pin env") or "")
+            if contracts.is_denied_pin_env_key(k) is None
+        ]
+    return []
+
+
 def close_proof_command(card_id, db=None):
     """The proof command a PASS line has to have run: the card's snapshot, '' when it has none. No body-line
     fallback: a card without an owner-confirmed command has no proof to run (spec step 6)."""
@@ -2103,6 +2234,38 @@ def pending_script_authorization(card_id):
     return why
 
 
+def script_hashes_intact(card_id, *, cmd="", cwd=None):
+    """(ok, reason): verify recorded proof script and `.crew/<card>/pins.json` SHA-256 digests match disk."""
+    import hashlib
+
+    if pending_script_authorization(card_id):
+        return False, "pending_script_authorization"
+    recorded = proof_script_hashes(card_id)
+    effective_cmd = cmd or close_proof_command(card_id)
+    if cwd is None:
+        row = card_row(card_id)
+        effective_cwd = proof_cwd(row[4]) if row else None
+    else:
+        effective_cwd = cwd
+    norm_recorded = {}
+    for path, expected_sha in recorded.items():
+        real_path = crew_safety._script_file(path)
+        try:
+            with open(real_path, "rb") as fh:
+                actual_sha = hashlib.sha256(fh.read()).hexdigest()
+        except OSError:
+            return False, "script_or_pins_hash_drifted"
+        if actual_sha != expected_sha:
+            return False, "script_or_pins_hash_drifted"
+        norm_recorded[os.path.normcase(os.path.realpath(real_path))] = expected_sha
+    current = crew_safety.script_hashes(effective_cmd, card_id=card_id, cwd=effective_cwd)
+    for path, cur_sha in current.items():
+        norm_path = os.path.normcase(os.path.realpath(crew_safety._script_file(path)))
+        if norm_path not in norm_recorded or norm_recorded[norm_path] != cur_sha:
+            return False, "script_or_pins_hash_drifted"
+    return True, ""
+
+
 def script_revisions(card_id, db=None):
     """The reasons proof scripts of this card were revised, oldest first (a revision record carries a `why`)."""
     return [str(d["why"]) for kind, d in snapshot_events(card_id, db) if d.get("why") and d.get("script_hashes")]
@@ -2191,10 +2354,10 @@ def first_pass(card_id):
 def close_check(card_id, body, claimed_ts=None, verdicts=None):
     """(ok, reason): may this card be closed now? `reason` is the exact thing missing when it may not.
 
-    The rule: the newest run of the card's proof command is a PASS, recorded since the newest claim by a crew
-    profile, and the newest verdict line of any kind is a PASS too (a check that failed after the proof passed
-    holds the card). `claimed_ts` is the newest claim's time (None: never claimed, no age limit). The dashboard's
-    verdict chip shows `verdict_lines(...)[-1]`, the same line this rule ends on."""
+    The rule: the newest run of the card's proof command by an eligible closer (`closer_profiles(body)`) is a PASS,
+    recorded since the newest claim, and no subsequent verdict line by an eligible closer is a FAIL. Stray verdicts
+    by non-closer profiles (e.g. `@default` probes) after the closer's PASS are ignored with an
+    `ignored_non_closer_verdict` diagnostic event."""
     if not needs_pass(body):
         return True, "no proof to run on this card"
     cmd = close_proof_command(card_id)
@@ -2206,18 +2369,53 @@ def close_check(card_id, body, claimed_ts=None, verdicts=None):
     if not proof:
         return False, ("no verdict line for the card's proof command `%s` since the newest claim; call "
                        "crew_verdict(card=%s)" % (cmd[:120], card_id))
-    if proof[-1]["verdict"] != "PASS":
-        return False, "the newest run of the proof command `%s` is a FAIL (rc=%s)" % (cmd[:120], proof[-1].get("rc"))
-    if vs[-1]["verdict"] != "PASS":
-        return False, "a check failed after the PASS line: `%s` (rc=%s)" % (
-            (vs[-1].get("command") or "")[:120], vs[-1].get("rc"))
     closers = closer_profiles(body)
-    if verdict_by(proof[-1]) not in closers:
+    eligible_proof = [v for v in proof if verdict_by(v) in closers]
+    if not eligible_proof:
+        if proof[-1]["verdict"] != "PASS":
+            return False, "the newest run of the proof command `%s` is a FAIL (rc=%s)" % (cmd[:120], proof[-1].get("rc"))
         mode = verify_mode(body)
         who = {"proof": "the writer", "independent": "the verifier (kanban_request_review, reviewer %sverifier)"
                % profile_prefix()}.get(mode, "a crew role profile")
         return False, "the PASS line was run by %r, not by %s" % (verdict_by(proof[-1]) or "unknown", who)
-    return True, "PASS by %s" % verdict_by(proof[-1])
+    last_closer = eligible_proof[-1]
+    if last_closer["verdict"] != "PASS":
+        return False, "the newest run of the proof command `%s` is a FAIL (rc=%s)" % (cmd[:120], last_closer.get("rc"))
+    idx = max(i for i, v in enumerate(vs) if v is last_closer)
+    after = vs[idx + 1:]
+    closer_fail_after = next((v for v in reversed(after) if verdict_by(v) in closers and v.get("verdict") != "PASS"), None)
+    if closer_fail_after is not None:
+        return False, "a check failed after the PASS line: `%s` (rc=%s)" % (
+            (closer_fail_after.get("command") or "")[:120], closer_fail_after.get("rc"))
+    strays = [v for v in after if verdict_by(v) not in closers]
+    if strays:
+        db = kanban_db()
+        if db:
+            existing = set()
+            for (raw_p,) in q_db(
+                db,
+                "select payload from task_events where task_id = ? and kind = 'ignored_non_closer_verdict'",
+                (card_id,),
+            ):
+                try:
+                    ep = json.loads(raw_p or "{}")
+                    existing.add((ep.get("by"), ep.get("verdict_ts"), ep.get("verdict")))
+                except ValueError:
+                    pass
+            for sv in strays:
+                key = (verdict_by(sv), sv.get("ts"), sv.get("verdict"))
+                if key not in existing:
+                    existing.add(key)
+                    _append_card_event(card_id, "ignored_non_closer_verdict", {
+                        "by": verdict_by(sv),
+                        "verdict": sv.get("verdict"),
+                        "rc": sv.get("rc"),
+                        "command": (sv.get("command") or "")[:200],
+                        "verdict_ts": sv.get("ts"),
+                        "closer": verdict_by(last_closer),
+                        "ts": time.time(),
+                    })
+    return True, "PASS by %s" % verdict_by(last_closer)
 
 
 FIX_DECISIONS = ("retry", "rescope", "split", "revise_script")      # the coordinator decisions that start a card over
@@ -2502,19 +2700,31 @@ def owner_proof_answer(card_id, brave=False):
                                                        res.get("status") or "not blocked"))
 
 
-def ledger_files(card_id):
-    """Every budget ledger for this card, in this home and in every profile home."""
+def _budget_roots():
     base = base_home()
-    roots = [os.path.join(base, "crew", "budget")]
+    candidates = [os.path.join(shared_crew_home(), "budget"), os.path.join(base, "crew", "budget")]
     profdir = os.path.join(base, "profiles")
     if os.path.isdir(profdir):
         for name in sorted(os.listdir(profdir)):
-            roots.append(os.path.join(profdir, name, "crew", "budget"))
+            candidates.append(os.path.join(profdir, name, "crew", "budget"))
+    out, seen = [], set()
+    for root in candidates:
+        key = os.path.normcase(os.path.abspath(root))
+        if key not in seen:
+            seen.add(key)
+            out.append(root)
+    return out
+
+
+def ledger_files(card_id):
+    """Every budget ledger for this card, in shared_crew_home(), base home, and every profile home."""
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(card_id))
     found = []
-    for root in roots:
-        path = os.path.join(root, card_id + ".json")
-        if os.path.exists(path):
-            found.append(path)
+    for root in _budget_roots():
+        for fn in ({card_id + ".json", safe + ".json"}):
+            path = os.path.join(root, fn)
+            if os.path.exists(path) and path not in found:
+                found.append(path)
     return found
 
 
@@ -2800,25 +3010,21 @@ def status_text(limit=8):
 
 
 def ledger_spent(card_id):
-    """(used, budget) over every budget ledger of the card, this home and every profile home, the
+    """(used, budget) over every budget ledger of the card, shared_crew_home(), base home, and every profile home, the
     `.spent` copies a retry keeps included: what the card has cost so far and what it was given."""
     used = budget = 0
-    base = base_home()
-    roots = [os.path.join(base, "crew", "budget")]
-    profdir = os.path.join(base, "profiles")
-    if os.path.isdir(profdir):
-        for name in sorted(os.listdir(profdir)):
-            roots.append(os.path.join(profdir, name, "crew", "budget"))
-    for root in roots:
-        for suffix in ("", ".spent"):
-            path = os.path.join(root, card_id + ".json" + suffix)
-            try:
-                with open(path, encoding="utf-8") as fh:
-                    data = json.load(fh)
-                used = max(used, int(data.get("used") or 0))
-                budget = max(budget, int(data.get("budget") or 0))
-            except (OSError, ValueError, TypeError, AttributeError):
-                continue
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(card_id))
+    for root in _budget_roots():
+        for stem in {card_id, safe}:
+            for suffix in ("", ".spent"):
+                path = os.path.join(root, stem + ".json" + suffix)
+                try:
+                    with open(path, encoding="utf-8") as fh:
+                        data = json.load(fh)
+                    used = max(used, int(data.get("used") or 0))
+                    budget = max(budget, int(data.get("budget") or 0))
+                except (OSError, ValueError, TypeError, AttributeError):
+                    continue
     return used, budget
 
 
@@ -3137,7 +3343,10 @@ def main():
                                    + (["--md"] if args.md else []))
         if args.cmd == "lesson":
             import crew_lessons
-            return crew_lessons.main(["add", "--role", args.role, "--text", args.text])
+            rc_lesson = crew_lessons.main(["add", "--role", args.role, "--text", args.text])
+            if rc_lesson == 0:
+                append_lesson_jsonl(args.role, args.text)
+            return rc_lesson
         if args.cmd == "stats":
             return cmd_stats(args)
     except ValueError as exc:

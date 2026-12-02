@@ -344,7 +344,8 @@ Answer in a few lines of reasoning, then end with exactly ONE JSON object on the
   {"decision": "verify"}                                run the card's proof now
   {"decision": "retry", "fix": "<what is different this time, concrete>", "model": "..", "provider": "..",
    "budget": N, "constraints": ".."}                    fix is required; the rest optional
-  {"decision": "rescope", "goal": "..", "done_when": "..", "proof_cmd": ".."}   when the contract itself is wrong
+  {"decision": "rescope", "goal": "..", "done_when": "..", "artifact": "..", "budget": N, "proof_cmd": ".."}
+                                                        when the contract itself (scope, artifact, budget, done_when) is wrong
   {"decision": "split", "children": [{"title","goal","role","artifact","lands","audience","done_when","constraints"}]}
                                                         children carry no proof_cmd, assignee or model: the card's own proof closes the tree
   {"decision": "revise_script", "why": "..", "delegate": false}   only when the proof was refused because its script
@@ -404,8 +405,12 @@ def check_decision(dec):
     text = lambda k: str(dec.get(k) or "").strip()  # noqa: E731
     if kind == "retry" and not text("fix"):
         return "a retry needs a non-empty `fix`: what is different this time"
-    if kind == "rescope" and not any(text(k) for k in ("goal", "done_when", "proof_cmd")):
-        return "a rescope needs at least one of goal, done_when, proof_cmd"
+    if kind == "rescope":
+        has_budget = dec.get("budget") is not None and str(dec.get("budget")).strip() != ""
+        if has_budget and clamp_budget(dec.get("budget")) is None:
+            return "rescope `budget` must be a positive integer"
+        if not (any(text(k) for k in ("goal", "done_when", "artifact", "proof_cmd")) or has_budget):
+            return "a rescope needs at least one of goal, done_when, artifact, budget, proof_cmd"
     if kind == "split" and not (isinstance(dec.get("children"), list) and dec["children"]):
         return "a split needs a non-empty `children` list"
     if kind == "ask_owner" and not text("question"):
@@ -475,6 +480,128 @@ def clamp_budget(value):
     return max(0, min(value, ceiling)) or None
 
 
+def _rescope_budget(body, dec, card_id):
+    """Effective budget ceiling for a coordinator rescope (explicit clamped>=floor, else existing ceiling if unspent)."""
+    if dec.get("budget") is not None and str(dec.get("budget")).strip() != "":
+        clamped = clamp_budget(dec.get("budget"))
+        if clamped:
+            return max(crew_card.budget_floor(), clamped)
+    existing = crew_card.parse_contract(body or "").get("budget")
+    if isinstance(existing, int) and existing > crew_card.spent_tokens(card_id):
+        return max(crew_card.budget_floor(), existing)
+    return None
+
+
+def _rewrite_rescope_lines(body, dec):
+    """Rewrite GOAL:, Done when:, Artifact:, and Budget: lines for a rescope decision (never proof command)."""
+    role = (crew_card.field(body, "Role") or "").strip().lower()
+    for key, label in (("goal", "GOAL"), ("done_when", "Done when")):
+        if str(dec.get(key) or "").strip():
+            body = crew_card.rewrite_line(body, label, dec[key])
+    art_raw = str(dec.get("artifact") or "").strip()
+    if art_raw:
+        concrete, _prose = crew_card.contracts.parse_artifact_paths(art_raw)
+        if role in crew_card.contracts.FILE_BACKED_ROLES and not concrete:
+            raise ValueError("rescope artifact must name concrete file/directory path(s) for role %s" % role)
+        norm_art = crew_card.contracts.normalize_artifact_field(art_raw, role=role)
+        body = crew_card.rewrite_line(body, "Artifact", norm_art)
+    if dec.get("budget") is not None and str(dec.get("budget")).strip() != "":
+        clamped = clamp_budget(dec.get("budget"))
+        if clamped:
+            body = crew_card.rewrite_line(body, "Budget", "%d tokens" % max(crew_card.budget_floor(), clamped))
+    return body
+
+
+def _nerve_amend_sync(ctx, card_id):
+    """Sync active Nerve contract after rescope via `nerve amend --from-card` using explicit Nerve plugin env."""
+    import shutil
+
+    base_home = crew_card.base_home()
+    env_nerve = (os.environ.get("HERMES_NERVE_PLUGIN_DIR") or "").strip()
+    candidates = ([env_nerve] if env_nerve else []) + [os.path.join(base_home, "plugins", "nerve")]
+    nerve_plugin_dir = next(
+        (c for c in candidates if c and os.path.isfile(os.path.join(c, "hermes_nerve", "cli.py"))),
+        "",
+    )
+    nerve_bin = "" if nerve_plugin_dir else (shutil.which("nerve") or "")
+    if not nerve_plugin_dir and not nerve_bin:
+        crew_card._append_card_event(
+            card_id,
+            "nerve_amend_skipped",
+            {"reason": "nerve_not_installed", "ts": time.time()},
+        )
+        return True, "nerve not installed"
+
+    board_slug = (ctx.board or crew_card.board_slug(ctx.db) or "default").strip() or "default"
+    env = crew_safety.proof_env()
+    env["HERMES_HOME"] = base_home
+    if ctx.db:
+        env["HERMES_KANBAN_DB"] = ctx.db
+    env["HERMES_KANBAN_BOARD"] = board_slug
+    if nerve_plugin_dir:
+        real_nerve = os.path.realpath(nerve_plugin_dir)
+        py_entries = [real_nerve]
+        hermes_src = (os.environ.get("HERMES_AGENT_DIR") or os.environ.get("HERMES_AGENT_SRC") or crew_card.hermes_root() or "").strip()
+        if hermes_src and os.path.isdir(hermes_src):
+            real_hermes = os.path.realpath(hermes_src)
+            if real_hermes not in py_entries:
+                py_entries.append(real_hermes)
+        prev_pp = (os.environ.get("PYTHONPATH") or "").strip()
+        if prev_pp:
+            py_entries.append(prev_pp)
+        env["PYTHONPATH"] = os.pathsep.join(py_entries)
+        cmd = [
+            sys.executable, "-m", "hermes_nerve.cli", "amend",
+            "--task", card_id, "--board", board_slug, "--from-card", "--actor", "orchestrator", "--json",
+        ]
+    else:
+        cmd = [
+            nerve_bin, "amend",
+            "--task", card_id, "--board", board_slug, "--from-card", "--actor", "orchestrator", "--json",
+        ]
+    br = crew_proc.run_bounded(cmd, timeout_s=60.0, env=env)
+    parsed = None
+    for line in reversed((br.stdout or "").splitlines()):
+        s = line.strip()
+        if s.startswith("{"):
+            try:
+                parsed = json.loads(s)
+                break
+            except ValueError:
+                continue
+    ok = (
+        br.exit_code == 0
+        and not br.timed_out
+        and (not isinstance(parsed, dict) or parsed.get("ok") is not False)
+    )
+    if ok:
+        crew_card._append_card_event(
+            card_id,
+            "nerve_amend",
+            {
+                "ok": True,
+                "rc": 0,
+                "board": board_slug,
+                "amended": parsed.get("amended") if isinstance(parsed, dict) else None,
+                "ts": time.time(),
+            },
+        )
+        return True, "nerve amended"
+    err_detail = (
+        parsed.get("error")
+        if isinstance(parsed, dict) and parsed.get("error")
+        else ((br.stderr or "") + "\n" + (br.stdout or "")).strip()
+    )
+    err_detail = " ".join(str(err_detail or ("rc=%s" % br.exit_code)).split())[-240:]
+    crew_card._append_card_event(
+        card_id,
+        "nerve_amend",
+        {"ok": False, "rc": br.exit_code, "board": board_slug, "error": err_detail, "ts": time.time()},
+    )
+    kanban("comment", card_id, "WARNING: nerve amend failed after coordinator rescope (%s)." % err_detail)
+    return False, err_detail
+
+
 def apply_retry(ctx, card, dec, decisions, with_contract=False, lift=True):
     """`lift=False`: a stopped card is written (fix, budget, ledger) but stays stopped: the caller moves it on in one
     step of its own (revise_script delegate: crew_card.send_to_verifier lifts and requests review together)."""
@@ -482,9 +609,10 @@ def apply_retry(ctx, card, dec, decisions, with_contract=False, lift=True):
     n = fix_count(decisions) + 1
     if with_contract:
         # the proof command is not a contract line the loop may rewrite: see ask_proof_change
-        for key, label in (("goal", "GOAL"), ("done_when", "Done when")):
-            if str(dec.get(key) or "").strip():
-                body = crew_card.rewrite_line(body, label, dec[key])
+        body = _rewrite_rescope_lines(body, dec)
+        target_budget = _rescope_budget(body, dec, cid)
+    else:
+        target_budget = clamp_budget(dec.get("budget"))
     body = coordinator_fix_body(body, n, dec) if str(dec.get("fix") or "").strip() else body
     notes = []
     stopped = card["status"] in ("blocked", "triage")
@@ -500,7 +628,7 @@ def apply_retry(ctx, card, dec, decisions, with_contract=False, lift=True):
     if card["status"] in ("blocked", "triage"):
         # one write of the rewritten card: a triaged card leaves triage through the kernel's own exit
         # (`specify_triage_task` with the new approach), a blocked one is edited and then unblocked
-        res = crew_card.retry_card(cid, budget=clamp_budget(dec.get("budget")), profile=None, body=body, unblock=lift)
+        res = crew_card.retry_card(cid, budget=target_budget, profile=None, body=body, unblock=lift)
         if not res.get("ok") or (res.get("unblock") or {}).get("rc") not in (0, None):
             return False, "retry did not lift the card: %s" % json.dumps(res.get("unblock") or res)[:160]
         if body != (card.get("body") or ""):
@@ -787,14 +915,25 @@ def apply_decision(ctx, card, decisions, dec):
     if kind == "rescope":
         new = str(dec.get("proof_cmd") or "").strip()
         old = crew_card.close_proof_command(card["id"])
+        body = _rewrite_rescope_lines(card.get("body") or "", dec)
         if not new or new == old:
-            return apply_retry(ctx, card, dec, decisions, with_contract=True)
-        # A different proof command is the owner's to confirm. Goal and done-when apply now; the card stays
+            if body != (card.get("body") or ""):
+                rc_edit, out_edit = set_body(card["id"], body)
+                if rc_edit != 0:
+                    return False, "could not write rescoped contract into card: %s" % out_edit[-160:]
+            ok_amend, amend_note = _nerve_amend_sync(ctx, card["id"])
+            if not ok_amend:
+                question = (
+                    "Coordinator rescoped card %s, but `nerve amend` failed (%s). "
+                    "Resolve Nerve supervision or confirm retry?" % (card["id"], amend_note[:160])
+                )
+                dec.clear()
+                dec.update({"decision": "ask_owner", "nerve_amend_failed": True, "question": question})
+                return apply_ask_owner(ctx, card, question)
+            ok_retry, retry_note = apply_retry(ctx, card, dec, decisions, with_contract=True)
+            return ok_retry, ("%s; %s" % (retry_note, amend_note) if ok_retry and amend_note else retry_note)
+        # A different proof command is the owner's to confirm. Non-proof contract lines apply now; the card stays
         # stopped until the answer writes the new snapshot (/crew-proof <card> yes), which also lifts it.
-        body = card.get("body") or ""
-        for key, label in (("goal", "GOAL"), ("done_when", "Done when")):
-            if str(dec.get(key) or "").strip():
-                body = crew_card.rewrite_line(body, label, dec[key])
         if body != (card.get("body") or ""):
             set_body(card["id"], body)
         dec.update(proof_change_ask(card["id"], old, new, why=str(dec.get("why") or dec.get("fix") or "")))     # recorded as the ask it became
@@ -861,9 +1000,9 @@ def audit_proof(ctx, card, event):
     """The coordinator's own run of a completed card's proof command, once per `completed` event.
 
     The writer's PASS proves the work at the time it finished; this run, by nobody who wrote it, proves it still
-    holds. A FAIL comments the output on the done card and opens one follow-up card under it (a chain of
-    MAX_AUDIT_FOLLOWUPS at most, then the owner is asked). Plan machinery (the coordinator's own cards) is not audited.
-    Every outcome is an `audit` crew_decision carrying the event id, which is what makes the audit run once."""
+    holds. On `uses_verifier_lane` (`independent|dual|agent`) cards already verified by an eligible verifier profile,
+    skip the redundant coordinator re-run when `script_hashes_intact` holds. A FAIL comments the output on the done
+    card and opens one follow-up card under it (a chain of MAX_AUDIT_FOLLOWUPS at most, then the owner is asked)."""
     body = card.get("body") or ""
     if (crew_card.field(body, "Role") or "").strip().lower() not in crew_card.writer_roles():
         return {"detail": "completed: no proof to audit"}
@@ -879,10 +1018,30 @@ def audit_proof(ctx, card, event):
         dec = {"decision": "audit", "outcome": "pass", "why": "closed on the coordinator's own PASS run"}
         record_decision(ctx, card, event, dec, dec["why"], True)
         return {"action": "audit pass", "detail": dec["why"]}
-    rc, out = run_verdict(card["id"], for_event=event["id"])
-    first = next((ln for ln in out.splitlines() if ln.strip()), "")
-    if rc == crew_card.PROOF_BLOCKED and crew_safety.is_script_block(script_reason(card)):
-        rc = 1          # the script was edited after the card finished: a failed audit, the follow-up redoes it
+    skip_rerun_failed = False
+    if crew_card.uses_verifier_lane(body):
+        verifiers = {crew_card.profile_prefix() + "verifier", crew_card.role_profile("verifier")}
+        verifier_closing = [v for v in closing if crew_card.verdict_by(v) in verifiers]
+        if verifier_closing and verifier_closing[-1].get("verdict") == "PASS":
+            intact, drift_why = crew_card.script_hashes_intact(
+                card["id"], cmd=cmd, cwd=crew_card.proof_cwd(body)
+            )
+            if intact:
+                dec = {
+                    "decision": "audit",
+                    "outcome": "pass",
+                    "why": "verified by eligible verifier lane; script and pin hashes intact",
+                }
+                record_decision(ctx, card, event, dec, dec["why"], True)
+                return {"action": "audit pass", "detail": dec["why"]}
+            rc, out = 1, "script or pins hash check failed after verifier PASS: %s" % drift_why
+            first = out
+            skip_rerun_failed = True
+    if not skip_rerun_failed:
+        rc, out = run_verdict(card["id"], for_event=event["id"])
+        first = next((ln for ln in out.splitlines() if ln.strip()), "")
+        if rc == crew_card.PROOF_BLOCKED and crew_safety.is_script_block(script_reason(card)):
+            rc = 1          # the script was edited after the card finished: a failed audit, the follow-up redoes it
     if rc == crew_card.PROOF_BLOCKED:
         # Not a failure: the safety floor refused the proof. The question rides on a blocked follow-up (a done
         # card can not be blocked, and crew_notify alerts on blocked ones), exactly as at the follow-up cap.

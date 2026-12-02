@@ -60,9 +60,11 @@ def _need(args, key):
 
 
 def _is_verifier():
-    """The calling profile is the verifier role. Only the prefixed name counts: role_profile() falls back to the
-    current profile when the role has none, which would make every caller a verifier."""
-    return crew_card.current_profile() == crew_card.profile_prefix() + VERIFIER_ROLE
+    """The calling profile is the verifier role (`crew-verifier`, mapped `reviewer`, or `crew.role: verifier`)."""
+    prof = crew_card.current_profile()
+    if prof in (crew_card.profile_prefix() + VERIFIER_ROLE, crew_card.ROLE_MAP.get("verifier")):
+        return True
+    return (crew_card.config_value("role") or "").strip().lower() == VERIFIER_ROLE
 
 
 @_guarded
@@ -110,8 +112,10 @@ def crew_lesson(args):
     """Record one lesson for a role (the file the next turn of that role is shown)."""
     import crew_lessons
     role = str(_need(args, "role"))
-    crew_lessons.add(role, str(_need(args, "text")))
-    return _out({"lesson": role, "file": crew_lessons.path()})
+    text = str(_need(args, "text"))
+    crew_lessons.add(role, text)
+    crew_card.append_lesson_jsonl(role, text)
+    return _out({"lesson": role, "file": crew_lessons.path(), "jsonl": crew_card.lessons_path()})
 
 
 @_guarded

@@ -123,11 +123,236 @@ REQUIRED_FIELDS = [
 PROOF_SCRIPT_RX = re.compile(r"(?:^|[\s'\"=/])\.crew/")
 NO_PROOF_RX = re.compile(r"^\s*\(\s*none\b", re.I)
 
+FILE_BACKED_ROLES: Tuple[str, ...] = ("worker", "verifier", "reviewer")
+_URL_SCHEME_RX = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_ABS_OR_REL_ROOT_RX = re.compile(r"^(?:[A-Za-z]:[/\\]|/|~[/\\]|\.{1,2}[/\\])")
+_SINGLE_TOKEN_ARTIFACT_RX = re.compile(r"^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,127}$")
+_PROSE_ONLY_PLACEHOLDERS: Set[str] = {
+    "none", "n/a", "na", "-", "null", "tbd", "todo", "unknown", "unspecified",
+    "nothing", "prose", "narrative", "changes", "summary", "output",
+    "yes/no", "pass/fail", "true/false", "read/write", "and/or",
+}
+
+PIN_ENV_IDENT_RX = re.compile(r"^[A-Z][A-Z0-9_]{1,127}$")
+PIN_ENV_DIGEST_SUFFIX_RX = re.compile(r"^[A-Z][A-Z0-9_]{2,63}_(SHA256|DIGEST|COMMIT|TREE_ID)$")
+PIN_ENV_PREFIX_DENYLIST: Tuple[str, ...] = (
+    "HERMES_", "LD_", "DYLD_", "GIT_", "PYTHON", "NODE_", "NPM_", "PIP_", "UV_",
+    "CARGO_", "RUST", "HTTP_", "HTTPS_", "NO_PROXY", "SSL_", "CURL_", "SSH_",
+    "AWS_", "AZURE_", "GOOGLE_", "OPENAI_", "ANTHROPIC_", "GH_", "GITHUB_",
+)
+PIN_ENV_SECRET_SUBSTRINGS: Tuple[str, ...] = (
+    "TOKEN", "SECRET", "KEY", "PASSWORD", "PASSWD", "AUTH",
+    "COOKIE", "CREDENTIAL", "PRIVATE", "BEARER", "WEBHOOK",
+)
+PIN_ENV_OS_BLOCKLIST: Set[str] = {
+    "PATH", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
+    "COMSPEC", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "SHELL", "BASH_ENV",
+    "ENV", "IFS", "PROMPT_COMMAND", "CDPATH", "KANBAN_DB", "WORKSPACE",
+    "CREW_SHARED_HOME", "CREW_COORDINATOR_TURN", "CREW_PROFILE_PREFIX", "CREW_PKG", "CREW_RUN_MARKER",
+}
+
+
+def _peel_matched_delimiters(raw: str) -> str:
+    s = str(raw or "").strip()
+    while len(s) >= 2:
+        if len(s) >= 4 and s.startswith("**") and s.endswith("**") and "**" not in s[2:-2]:
+            s = s[2:-2].strip()
+            continue
+        first = s[0]
+        if first in ("`", '"', "'") and s[-1] == first and first not in s[1:-1]:
+            s = s[1:-1].strip()
+            continue
+        break
+    return s
+
+
+def _split_outside_backticks(text: str, seps: Set[str]) -> List[str]:
+    parts: List[str] = []
+    buf: List[str] = []
+    tick_len = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == "`":
+            run = 1
+            while i + run < n and text[i + run] == "`":
+                run += 1
+            if tick_len == 0:
+                tick_len = run
+            elif run == tick_len:
+                tick_len = 0
+            buf.append(text[i : i + run])
+            i += run
+            continue
+        if tick_len == 0 and text[i] in seps:
+            piece = "".join(buf).strip()
+            if piece:
+                parts.append(piece)
+            buf = []
+            i += 1
+            continue
+        buf.append(text[i])
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _strip_trailing_parens_outside_backticks(text: str) -> str:
+    out: List[str] = []
+    tick_len = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == "`":
+            run = 1
+            while i + run < n and text[i + run] == "`":
+                run += 1
+            if tick_len == 0:
+                tick_len = run
+            elif run == tick_len:
+                tick_len = 0
+            out.append(text[i : i + run])
+            i += run
+            continue
+        if tick_len == 0 and text[i] == "(" and (i == 0 or text[i - 1].isspace()):
+            close = text.find(")", i + 1)
+            if close != -1 and "(" not in text[i + 1 : close] and "`" not in text[i + 1 : close]:
+                k = close + 1
+                while k < n and text[k].isspace():
+                    k += 1
+                if k == n or text[k] in {",", "|"}:
+                    while out and out[-1] in {" ", "\t"}:
+                        out.pop()
+                    i = close + 1
+                    continue
+        out.append(text[i])
+        i += 1
+    return "".join(out).strip()
+
+
+def _is_concrete_artifact_token(tok: str, *, was_delimited: bool = False) -> bool:
+    low = tok.lower()
+    if not tok or low in _PROSE_ONLY_PLACEHOLDERS or _URL_SCHEME_RX.match(tok):
+        return False
+    if any(ch in tok for ch in ("\r", "\n", "\0", "?", "*", "<", ">", '"')):
+        return False
+    has_sep = "/" in tok or "\\" in tok
+    leaf = re.split(r"[/\\]", tok.rstrip("/\\"))[-1]
+    has_ext = "." in leaf and not (leaf.startswith(".") and leaf.count(".") == 1)
+    is_dir_slash = tok.endswith(("/", "\\"))
+    if any(ch.isspace() for ch in tok):
+        return bool((was_delimited or _ABS_OR_REL_ROOT_RX.match(tok)) and has_sep and (has_ext or is_dir_slash))
+    if has_sep or has_ext:
+        return True
+    return bool(_SINGLE_TOKEN_ARTIFACT_RX.match(tok) and tok not in (".", ".."))
+
+
+def parse_artifact_paths(raw: Optional[str]) -> Tuple[List[str], List[str]]:
+    """Split an Artifact: value into (concrete_paths, prose_notes)."""
+    cleaned = str(raw or "").strip()
+    while len(cleaned) >= 4 and cleaned.startswith("**") and cleaned.endswith("**") and "**" not in cleaned[2:-2]:
+        cleaned = cleaned[2:-2].strip()
+    if not cleaned:
+        return [], []
+    stripped_notes = _strip_trailing_parens_outside_backticks(cleaned)
+    raw_tokens = _split_outside_backticks(stripped_notes, {",", "|"})
+    concrete: List[str] = []
+    prose: List[str] = []
+    for raw_tok in raw_tokens:
+        s_raw = raw_tok.strip()
+        if not s_raw:
+            continue
+        was_delimited = len(s_raw) >= 2 and s_raw[0] in ("`", '"', "'") and s_raw[-1] == s_raw[0]
+        tok = _peel_matched_delimiters(s_raw)
+        tok = _peel_matched_delimiters(_strip_trailing_parens_outside_backticks(tok))
+        if not tok:
+            continue
+        if _is_concrete_artifact_token(tok, was_delimited=was_delimited):
+            if tok not in concrete:
+                concrete.append(tok)
+        else:
+            prose.append(tok)
+    return concrete, prose
+
+
+def normalize_artifact_field(raw: Optional[str], *, role: str = "") -> str:
+    """Return comma-normalized concrete artifact paths for file-backed roles, else stripped text."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    concrete, prose = parse_artifact_paths(text)
+    if concrete and (not prose or str(role or "").strip().lower() in FILE_BACKED_ROLES):
+        return ", ".join(concrete)
+    return text
+
+
+def is_denied_pin_env_key(key: str) -> Optional[str]:
+    """Return a denial reason if `key` violates identifier, prefix, secret, or OS denylists, else None."""
+    k = str(key or "").strip()
+    if not PIN_ENV_IDENT_RX.match(k):
+        return "must match ^[A-Z][A-Z0-9_]{1,127}$"
+    up = k.upper()
+    if up in PIN_ENV_OS_BLOCKLIST:
+        return "blocked OS/runtime environment variable"
+    for pref in PIN_ENV_PREFIX_DENYLIST:
+        if up.startswith(pref):
+            return f"matches forbidden prefix {pref!r}"
+    for sub in PIN_ENV_SECRET_SUBSTRINGS:
+        if sub in up:
+            return f"contains forbidden secret token {sub!r}"
+    return None
+
+
+def is_allowed_pin_env_key(key: str, *, confirmed_names: Optional[Sequence[str]] = None) -> bool:
+    """True iff `key` passes all denylists AND either matches strict digest suffix or owner-confirmed Pin env."""
+    if is_denied_pin_env_key(key) is not None:
+        return False
+    allowed_explicit = {str(n).strip() for n in (confirmed_names or ()) if str(n).strip()}
+    if key in allowed_explicit:
+        return True
+    return bool(PIN_ENV_DIGEST_SUFFIX_RX.match(key))
+
+
+def parse_pin_env_names(raw: Union[None, str, Sequence[str]]) -> List[str]:
+    """Parse comma/pipe/whitespace-separated Pin env variable names preserving order."""
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple, set)):
+        tokens = [str(x).strip() for x in raw if str(x).strip()]
+    else:
+        cleaned = _peel_matched_delimiters(str(raw or ""))
+        tokens = [t.strip().strip("`'\"") for t in re.split(r"[,|\s]+", cleaned) if t.strip().strip("`'\"")]
+    out: List[str] = []
+    for tok in tokens:
+        if tok and tok not in out:
+            out.append(tok)
+    return out
+
+
+def pin_env_gaps(raw: Union[None, str, Sequence[str]]) -> List[str]:
+    """Validate declared Pin env names at intake (Advisory A4)."""
+    names = parse_pin_env_names(raw)
+    if not names:
+        return []
+    if len(names) > 16:
+        return ["Pin env (at most 16 environment variable names may be declared)"]
+    bad: List[str] = []
+    for name in names:
+        why = is_denied_pin_env_key(name)
+        if why:
+            bad.append(f"{name} ({why})")
+    if bad:
+        return ["Pin env (invalid or denylisted variable(s): %s)" % "; ".join(bad)]
+    return []
+
+
 # Tolerant contract header line regex
 # Matches plain 'Key:', decorated '**Key:**', markdown bullet '- **Key:**', header '### Key:'
 CONTRACT_FIELD_LINE_RX = re.compile(
     r"^\s*(?:[-*]\s+)?(?:\#{1,6}\s+)?(?:\*\*|\*|__|_)?\s*"
-    r"(Role|Coordinator|Verifier|Verify|Budget|Origin|Route|GOAL|Artifact|Lands at|For|Constraints|Inputs|Units|"
+    r"(Role|Coordinator|Verifier|Verify|Budget|Origin|Route|Pin env|GOAL|Artifact|Lands at|For|Constraints|Inputs|Units|"
     r"Done when|proof command|Proof mode|Proof approved|Proof script)\s*"
     r"(?:\*\*|\*|__|_)?\s*:\s*(?:\*\*|\*|__|_)?\s*(.*?)(?:\*\*|\*|__|_)?\s*$",
     re.I
@@ -142,6 +367,8 @@ KEY_NORM_MAP: Dict[str, str] = {
     "budget": "budget",
     "origin": "origin",
     "route": "route",
+    "pin env": "pin_env",
+    "pin_env": "pin_env",
     "goal": "goal",
     "artifact": "artifact",
     "lands at": "lands",
@@ -196,6 +423,7 @@ class ContractCard:
     inputs: str = ""
     units: str = ""
     route: str = ""
+    pin_env: str = ""
     model: str = ""
     provider: str = ""
     coordinator: str = ""
@@ -237,6 +465,7 @@ class ContractCard:
             "inputs": self.inputs,
             "units": self.units,
             "route": self.route,
+            "pin_env": self.pin_env,
             "model": self.model,
             "provider": self.provider,
             "coordinator": self.coordinator,
@@ -412,6 +641,9 @@ def parse_markdown_card(body: str) -> ContractCard:
     else:
         units_val = ""
 
+    pin_env_names = parse_pin_env_names(get_text("pin_env"))
+    pin_env_val = ", ".join(pin_env_names)
+
     return ContractCard(
         role=role_val,
         coordinator=get_text("coordinator"),
@@ -420,6 +652,7 @@ def parse_markdown_card(body: str) -> ContractCard:
         budget=budget_val,
         origin=get_text("origin"),
         route=route_class,
+        pin_env=pin_env_val,
         model=model,
         provider=provider,
         goal=get_text("goal"),
@@ -454,6 +687,8 @@ def validate_contract(
 
     gaps: List[str] = []
     proof_command = str(data.get("proof_cmd") or "").strip()
+    role = str(data.get("role") or "").strip().lower()
+    verify_mode = str(data.get("verify") or "").strip().lower()
 
     # 1. Script collision check
     if proof_taken_checker and proof_command:
@@ -467,20 +702,28 @@ def validate_contract(
     # 2. Required fields check in canonical contract order:
     # GOAL, Artifact, Lands at, For, Done when, proof command
     for key, label in REQUIRED_FIELDS:
-        if key == "proof_cmd" and (allow_no_proof or data.get("verify") == VerifyMode.CLOSEOUT.value):
+        if key == "proof_cmd" and (allow_no_proof or verify_mode == VerifyMode.CLOSEOUT.value):
             continue
         val = str(data.get(key) or "").strip()
         if not val:
             gaps.append(label)
+        elif key == "artifact" and role in FILE_BACKED_ROLES and not (
+            allow_no_proof or verify_mode == VerifyMode.CLOSEOUT.value
+        ):
+            concrete_paths, _prose = parse_artifact_paths(val)
+            if not concrete_paths:
+                gaps.append(
+                    "Artifact (must name at least one concrete file or directory path such as "
+                    "`src/module.py` or `reviews/findings-v1.md`, separated by `,` or `|`; got prose-only %r)"
+                    % val
+                )
 
     # 3. Role check
-    role = str(data.get("role") or "").strip().lower()
     valid_roles = Role.accepted_roles()
     if role not in valid_roles:
         gaps.append("role (worker, content, or verifier)")
 
     # 4. Verify mode check
-    verify_mode = str(data.get("verify") or "").strip().lower()
     valid_verify_modes = ("",) + VerifyMode.accepted_modes()
     if verify_mode not in valid_verify_modes:
         gaps.append("Verify (proof, independent, agent, or dual)")
@@ -489,6 +732,9 @@ def validate_contract(
     inputs_val = str(data.get("inputs") or "")
     if len(inputs_val) > INPUTS_MAX:
         gaps.append("Inputs (pasted text over %d characters: ask the owner for a file path instead)" % INPUTS_MAX)
+
+    # 6. Pin env validation (Advisory A4)
+    gaps.extend(pin_env_gaps(data.get("pin_env")))
 
     return ContractGaps(gaps)
 
@@ -504,6 +750,10 @@ def prepare_contract_model(
     gaps = validate_contract(card, allow_no_proof=allow_no_proof, proof_taken_checker=proof_taken_checker)
     if gaps:
         raise ValueError("contract incomplete, missing: " + ", ".join(gaps))
+
+    card.artifact = normalize_artifact_field(card.artifact, role=card.role)
+    if card.pin_env:
+        card.pin_env = ", ".join(parse_pin_env_names(card.pin_env))
 
     # Budget floor enforcement
     budget_int = int(card.budget) if card.budget is not None else 0
@@ -566,6 +816,10 @@ def render_contract_body(
         lines.append("Route: %s" % route)
     elif model and provider:
         lines.append("Route: %s/%s" % (model, provider))
+
+    pin_env_names = parse_pin_env_names(d.get("pin_env"))
+    if pin_env_names:
+        lines.append("Pin env: %s" % ", ".join(pin_env_names))
 
     lines += [
         "",

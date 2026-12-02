@@ -26,16 +26,22 @@ have the verifier rewrite it, with a reason on record); the writer never writes 
 import contextlib
 import contextvars
 import hashlib
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
 from collections import namedtuple
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+PARENT_ROOT = os.path.dirname(HERE)
+if PARENT_ROOT not in sys.path:
+    sys.path.insert(0, PARENT_ROOT)
+import contracts  # noqa: E402
 import crew_proc  # noqa: E402
 
 IS_WINDOWS = os.name == "nt"     # a name of its own so a test can pin the Windows branch on Linux
@@ -332,7 +338,73 @@ def _site_packages_compatible(sp_dir, target_ver):
     return sp_ver is None or sp_ver == target_ver
 
 
-def proof_env(extra=None, *, cmd=None):
+_SAFE_CARD_SEGMENT_RX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+MAX_CARD_PINS = 16
+MAX_CARD_PIN_VALUE_LEN = 256
+
+
+def _resolve_card_pins_path(card_id: str | None, *, workspace: str | None = None, card_body: str = "") -> Path | None:
+    cid = str(card_id or "").strip()
+    if not cid or cid in (".", "..") or not _SAFE_CARD_SEGMENT_RX.match(cid):
+        return None
+    ws = str(workspace or "").strip()
+    body = card_body or ""
+    if not ws:
+        try:
+            import crew_card
+            if not body:
+                row = crew_card.card_row(cid)
+                body = row[4] if row else ""
+            if body:
+                ws = crew_card.proof_cwd(body) or ""
+        except Exception:  # noqa: BLE001
+            ws = ""
+    if not ws:
+        ws = os.getcwd()
+    p = Path(ws) / ".crew" / cid / "pins.json"
+    if p.is_symlink() or p.parent.is_symlink() or p.parent.parent.is_symlink():
+        return None
+    return p
+
+
+def load_card_pins(
+    card_id: str,
+    *,
+    workspace: str | None = None,
+    card_body: str = "",
+) -> tuple[dict[str, str], Path | None]:
+    """Load verifier-owned non-secret pins strictly from `<workspace>/.crew/<card_id>/pins.json`."""
+    pins_path = _resolve_card_pins_path(card_id, workspace=workspace, card_body=card_body)
+    if pins_path is None or not pins_path.is_file():
+        return {}, None
+    try:
+        raw = json.loads(pins_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}, pins_path
+    if not isinstance(raw, dict) or len(raw) > MAX_CARD_PINS:
+        return {}, pins_path
+
+    confirmed: list[str] = []
+    try:
+        import crew_card
+        confirmed = list(crew_card.confirmed_pin_env(card_id, card_body=card_body))
+    except Exception:  # noqa: BLE001
+        confirmed = contracts.parse_pin_env_names(contracts.parse_markdown_card(card_body).pin_env) if card_body else []
+
+    filtered: dict[str, str] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            continue
+        if len(v) > MAX_CARD_PIN_VALUE_LEN or any(ch in v for ch in ("\r", "\n", "\x00")):
+            continue
+        key = k.strip()
+        if not contracts.is_allowed_pin_env_key(key, confirmed_names=confirmed):
+            continue
+        filtered[key] = v
+    return filtered, pins_path
+
+
+def proof_env(extra=None, *, cmd=None, card_id=None, workspace=None, card_body=""):
     """The environment a proof (and the coordinator's own subprocesses) runs with: Hermes's scrubbed child env,
     plus the few variables the crew scripts need to find the board. Never os.environ as it is."""
     try:
@@ -386,6 +458,9 @@ def proof_env(extra=None, *, cmd=None):
                 seen_pp.add(key_p)
                 merged_pp.append(real_p)
         env["PYTHONPATH"] = os.pathsep.join(merged_pp)
+    if card_id:
+        pins, _pins_path = load_card_pins(str(card_id), workspace=workspace, card_body=card_body)
+        env.update(pins)
     env.update(extra or {})
     return env
 
@@ -620,8 +695,8 @@ def proof_mode(card_id, cmd=None):
     return "safe"
 
 
-def script_hashes(cmd):
-    """{path: sha256 of its bytes} for every script file the proof command names that exists right now."""
+def script_hashes(cmd, *, card_id=None, cwd=None):
+    """{path: sha256 of its bytes} for every script file the proof command names (plus `.crew/<card_id>/pins.json` when present)."""
     out = {}
     for path in SCRIPT_RX.findall(str(cmd or "")):
         try:
@@ -629,17 +704,30 @@ def script_hashes(cmd):
                 out[path] = hashlib.sha256(fh.read()).hexdigest()
         except OSError:
             continue
+    if card_id:
+        pins_path = _resolve_card_pins_path(str(card_id), workspace=cwd)
+        if pins_path is not None and pins_path.is_file():
+            try:
+                norm_pin = os.path.abspath(str(pins_path)).replace("\\", "/")
+                out[norm_pin] = hashlib.sha256(pins_path.read_bytes()).hexdigest()
+            except OSError:
+                pass
     return out
 
 
-def script_change(card_id, cmd, record=False):
-    """Why this card's proof scripts may not run, '' when they may: a script whose hash differs from the recorded
-    one, unless the coordinator authorized a revision (then the new hash is recorded with that reason). With
-    `record`, a script not seen before gets its hash recorded now (the first run binds it)."""
+def script_change(card_id, cmd, record=False, cwd=None):
+    """Why this card's proof scripts/pins may not run, '' when they may: a script or `.crew/<card>/pins.json` whose
+    hash differs from the recorded one (or a recorded pins.json that was deleted), unless the coordinator authorized
+    a revision (then the new hash is recorded with that reason). With `record`, a script/pin not seen before gets its
+    hash recorded now (the first run binds it)."""
     import crew_card
     known = crew_card.proof_script_hashes(card_id)
-    now = script_hashes(cmd)
-    changed = sorted(p for p, h in now.items() if p in known and known[p] != h)
+    now = script_hashes(cmd, card_id=card_id, cwd=cwd)
+    changed = [p for p, h in now.items() if p in known and known[p] != h]
+    for kp in known:
+        if kp not in now and kp.replace("\\", "/").endswith("/pins.json") and not os.path.isfile(_script_file(kp)):
+            changed.append(kp)
+    changed = sorted(set(changed))
     why = crew_card.pending_script_authorization(card_id) if changed else ""
     if changed and not why:
         return SCRIPT_CHANGED + ", ".join(changed)
@@ -710,9 +798,6 @@ def run_proof(cmd, cwd=None, timeout=300, mode="safe", card=None):
     goes to PowerShell instead of Git Bash, which would only answer 127; every other proof runs in bash as before.
     The PowerShell lint in check_proof is the intake's preflight, not a floor: here only Hermes's floors refuse."""
     ok, why = _floors(cmd, mode)
-    if ok and card:
-        why = script_change(card, cmd, record=True)
-        ok = not why
     if not ok:
         return Result(BLOCKED_RC, why, why)
     if cwd is None:
@@ -751,6 +836,10 @@ def run_proof(cmd, cwd=None, timeout=300, mode="safe", card=None):
                     if any(os.path.exists(os.path.join(r, w)) for w in words):
                         cwd = r
                         break
+    if card:
+        why = script_change(card, cmd, record=True, cwd=cwd)
+        if why:
+            return Result(BLOCKED_RC, why, why)
     argv = cmd
     if IS_WINDOWS and detect_bare_powershell(cmd):
         argv = [_powershell(), "-NoProfile", "-NonInteractive", "-Command", _PS_WRAPPER % cmd]
@@ -762,7 +851,7 @@ def run_proof(cmd, cwd=None, timeout=300, mode="safe", card=None):
             return Result(127, "Git Bash was not found next to git.exe: crew proofs run in Git Bash on Windows "
                                "(install Git for Windows); the proof was not run", "")
         argv = [bash, "-c", cmd]
-    br = crew_proc.run_bounded(argv, timeout_s=timeout, cwd=cwd, env=proof_env(cmd=cmd))
+    br = crew_proc.run_bounded(argv, timeout_s=timeout, cwd=cwd, env=proof_env(cmd=cmd, card_id=card, workspace=cwd))
     if br.timed_out:
         return Result(124, "proof command timed out after %ss" % timeout, "")
     out = (br.stdout or "") + (br.stderr or "")

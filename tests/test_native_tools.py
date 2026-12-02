@@ -192,6 +192,7 @@ class CrewCardCreateHandlerTests(unittest.TestCase):
             "title": "Dry run card",
             "role": "worker",
             "goal": "Test goal execution",
+            "artifact": "src/out.py",
             "proof_cmd": "python -V",
             "dry_run": True,
         })
@@ -217,6 +218,7 @@ class CrewCardCreateHandlerTests(unittest.TestCase):
             "title": "Constraint card",
             "role": "worker",
             "goal": "Test constraints preservation",
+            "artifact": "src/out.py",
             "proof_cmd": "python -V",
             "proof_mode": "safe",
             "constraints": "ZERO-CHECKOUT-MUST-SURVIVE; worktree isolation",
