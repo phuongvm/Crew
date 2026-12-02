@@ -101,6 +101,23 @@ class CrewSafetyResolutionTests(unittest.TestCase):
             self.assertIn("Hermes safety checks could not be loaded", str(ctx.exception))
             self.assertIn("Hermes venv interpreter", str(ctx.exception))
 
+    def test_hermes_loader_installs_compat_finder_for_moved_modules(self):
+        """_hermes installs hermes_agent.compat so moved tools.approval* modules load cleanly without hermes_bootstrap."""
+        orig_meta = list(sys.meta_path)
+        saved_mod = sys.modules.pop("tools.approval_detection", None)
+        try:
+            sys.meta_path[:] = [
+                f for f in sys.meta_path
+                if not (type(f).__name__ == "Finder" and type(f).__module__.startswith("hermes_agent.compat"))
+            ]
+            crew_safety._hermes()
+            import tools.approval_detection as det
+            self.assertTrue(callable(getattr(det, "detect_hardline_command", None)))
+        finally:
+            sys.meta_path[:] = orig_meta
+            if saved_mod is not None:
+                sys.modules["tools.approval_detection"] = saved_mod
+
     def test_find_hermes_sources_accepts_only_real_checkouts(self):
         """A dir without hermes_cli/__init__.py (e.g. debris from a failed install) never becomes a Hermes
         source, so proof_env() never puts it on the proof PYTHONPATH; a real checkout is still found."""

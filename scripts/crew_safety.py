@@ -163,6 +163,11 @@ def _hermes():
             sys.path.append(src)
     _venv_deps()
     try:
+        from hermes_agent.compat import install as _install_compat
+        _install_compat()
+    except ImportError:
+        pass
+    try:
         import tools.approval_detection  # noqa: F401
     except ImportError as exc:
         raise ImportError(
@@ -338,6 +343,12 @@ def proof_env(extra=None, *, cmd=None):
         env = {k: v for k, v in os.environ.items() if k in ENV_KEEP or k.startswith("CREW_")}
     env.update({k: os.environ[k] for k in ENV_KEEP if k in os.environ})
     _home_vars(env)
+    if IS_WINDOWS and sys.executable and "windowsapps" not in sys.executable.lower():
+        which_py = shutil.which("python", path=env.get("PATH")) or ""
+        if not which_py or "windowsapps" in which_py.lower():
+            exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+            if os.path.isdir(exe_dir):
+                env["PATH"] = exe_dir + (os.pathsep + env["PATH"] if env.get("PATH") else "")
     import glob
     effective_cmd = cmd if cmd is not None else _ACTIVE_PROOF_CMD.get()
     target_py_ver = _proof_python_version(effective_cmd, env)
