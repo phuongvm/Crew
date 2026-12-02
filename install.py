@@ -438,7 +438,7 @@ def step_lineups(apply):
     """Copy the package's crew-home/lineups/*.json into <crew folder>/lineups/: missing ones are added, unedited ones
     updated, edited ones kept and reported."""
     src_dir = SRC_DIR / "crew-home" / "lineups"
-    names = sorted(p.name for p in src_dir.glob("*.json")) if src_dir.is_dir() else []
+    names = _crew_lineup().shipped_lineup_files(src_dir)
     if not names:
         return "OK", "no shipped lineups"
     try:

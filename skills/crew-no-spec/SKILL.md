@@ -1,7 +1,7 @@
 ---
 name: crew-no-spec
 description: "Run /crew-no-spec direct Crew card intake without OpenSpec"
-version: 0.11.0
+version: 0.11.1
 ---
 
 # /crew-no-spec - adaptive exploration & fast-track coordinator intake

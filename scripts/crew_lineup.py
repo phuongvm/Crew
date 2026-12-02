@@ -131,6 +131,16 @@ def _version():
 
 # ---------------------------------------------------------------- finding
 
+BLOCKED_SHIPPED_LINEUPS = frozenset({"pentest"})
+
+
+def is_blocked_shipped_lineup(name_or_filename: str) -> bool:
+    stem = os.path.basename(str(name_or_filename or "").strip()).lower()
+    if stem.endswith(".json"):
+        stem = stem[:-5]
+    return stem in BLOCKED_SHIPPED_LINEUPS
+
+
 def _is_pathish(s):
     return s.endswith(".json") or "/" in s or os.sep in s or s.startswith(".")
 
@@ -139,6 +149,29 @@ def shipped_dir():
     """The lineups the package ships: <package>/crew-home/lineups/, a mirror of <crew folder>/lineups/ that the
     installer copies them into. Looked up after the owner's own folder, so a name works before the first install."""
     return os.path.join(package_dir(), "crew-home", "lineups")
+
+
+def shipped_lineup_files(src_dir: str | os.PathLike | None = None) -> list[str]:
+    target = os.fspath(src_dir) if src_dir is not None else shipped_dir()
+    if not os.path.isdir(target):
+        return []
+    return sorted(
+        f for f in os.listdir(target)
+        if f.endswith(".json") and not is_blocked_shipped_lineup(f)
+    )
+
+
+def _is_blocked_shipped_path(path: str) -> bool:
+    if not is_blocked_shipped_lineup(os.path.basename(path)):
+        return False
+    try:
+        pkg_shipped = os.path.normcase(os.path.realpath(shipped_dir()))
+    except LineupError:
+        return False
+    target = os.path.normcase(os.path.realpath(path))
+    return target == os.path.join(pkg_shipped, os.path.normcase(os.path.basename(target))) or target.startswith(
+        pkg_shipped.rstrip("\\/") + os.sep
+    )
 
 
 def _search_dirs():
@@ -157,6 +190,9 @@ def find(name_or_path):
         raise LineupError("no lineup named")
     if _is_pathish(s):
         p = os.path.abspath(os.path.expanduser(s))
+        if _is_blocked_shipped_path(p):
+            stem = os.path.splitext(os.path.basename(p))[0]
+            raise LineupError("shipped lineup %r is blocked by fork safety policy" % stem)
         if not os.path.isfile(p):
             raise LineupError("lineup file not found: %s" % p)
         return p
@@ -164,10 +200,14 @@ def find(name_or_path):
         raise LineupError("'default' is the shipped crew (worker + content), not a lineup file")
     if not LINEUP_NAME_RX.match(s):
         raise LineupError("bad lineup name %r (lowercase letters, digits, '-', max 32)" % s)
-    for d, _src in _search_dirs():
+    for d, src in _search_dirs():
+        if src == "package" and is_blocked_shipped_lineup(s):
+            continue
         p = os.path.join(d, s + ".json")
         if os.path.isfile(p):
             return os.path.abspath(p)
+    if is_blocked_shipped_lineup(s):
+        raise LineupError("shipped lineup %r is blocked by fork safety policy" % s)
     raise LineupError("no lineup %r (looked in %s)" % (s, ", ".join(d for d, _ in _search_dirs())))
 
 
@@ -593,6 +633,9 @@ def _validate(data, default_name, files_root, sources=None):
 
 
 def _load(path, files_root=None, name=None, sources=None):
+    if _is_blocked_shipped_path(os.path.abspath(os.path.expanduser(str(path)))):
+        stem = os.path.splitext(os.path.basename(str(path)))[0]
+        raise LineupError("shipped lineup %r is blocked by fork safety policy" % stem)
     data = _read_json(path)
     stem = os.path.splitext(os.path.basename(path))[0]
     if name and isinstance(data, dict):
@@ -725,7 +768,9 @@ def list_lineups():
     out, seen = [], set()
     for d, src in _search_dirs():
         try:
-            names = sorted(f for f in os.listdir(d) if f.endswith(".json"))
+            names = shipped_lineup_files(d) if src == "package" else sorted(
+                f for f in os.listdir(d) if f.endswith(".json")
+            )
         except OSError:
             continue
         for f in names:

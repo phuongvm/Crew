@@ -220,33 +220,37 @@ class ShippedLineupsStepTests(_InstallBox):
     edit is kept, an unedited copy follows the package, a deleted one comes back."""
 
     def shipped(self):
-        return sorted(p.name for p in (REPO / "crew-home" / "lineups").glob("*.json"))
+        return CI._crew_lineup().shipped_lineup_files()
 
     def dst(self, name):
         return os.path.join(self.crew, "lineups", name)
 
     def test_copies_every_shipped_lineup_and_converges(self):
         names = self.shipped()
-        self.assertTrue({"security.json", "design.json", "pentest.json"} <= set(names), names)
+        self.assertEqual(["design.json", "security.json"], names)
         self.assertEqual("CHANGED", CI.step_lineups(False)[0])
         self.assertFalse(any(os.path.exists(self.dst(n)) for n in names if n != "duo.json"), "--check writes nothing")
         self.assertEqual("CHANGED", CI.step_lineups(True)[0])
         for n in names:
             self.assertEqual(Path(REPO, "crew-home", "lineups", n).read_bytes(), Path(self.dst(n)).read_bytes(), n)
+        self.assertFalse(os.path.exists(self.dst("pentest.json")))
         self.assertEqual("OK", CI.step_lineups(False)[0])
-        # found by name from the crew folder, as a user lineup
+        # found by name from the crew folder, as a user lineup; blocked pentest remains refused
         import crew_lineup
-        self.assertEqual(crew_lineup.find("pentest"), self.dst("pentest.json"))
+        self.assertEqual(crew_lineup.find("design"), self.dst("design.json"))
+        with self.assertRaises(crew_lineup.LineupError):
+            crew_lineup.find("pentest")
 
     def test_an_owner_edit_is_kept_and_a_deleted_one_comes_back(self):
         CI.step_lineups(True)
         Path(self.dst("design.json")).write_text('{"name": "design", "roles": []}', encoding="utf-8")
-        os.remove(self.dst("pentest.json"))
+        os.remove(self.dst("security.json"))
         status, detail = CI.step_lineups(True)
         self.assertEqual("CHANGED", status, detail)
         self.assertIn("kept your edit of design", detail)
         self.assertEqual('{"name": "design", "roles": []}', Path(self.dst("design.json")).read_text(encoding="utf-8"))
-        self.assertTrue(os.path.isfile(self.dst("pentest.json")))
+        self.assertTrue(os.path.isfile(self.dst("security.json")))
+        self.assertFalse(os.path.exists(self.dst("pentest.json")))
         self.assertEqual("OK", CI.step_lineups(False)[0])
 
     def test_an_unedited_copy_follows_the_package(self):

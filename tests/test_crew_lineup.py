@@ -270,14 +270,14 @@ class Build(LineupCase):
 
 
 class ShippedLineups(LineupCase):
-    """Every lineup the package ships (crew-home/lineups/) is valid, builds, and is found by name."""
+    """Every allowed lineup the package ships (crew-home/lineups/) is valid, builds, and is found by name."""
 
     def shipped(self):
-        return sorted((REPO / "crew-home" / "lineups").glob("*.json"))
+        return [REPO / "crew-home" / "lineups" / f for f in crew_lineup.shipped_lineup_files()]
 
     def test_every_shipped_lineup_validates_and_builds(self):
         files = self.shipped()
-        self.assertTrue({"security", "design", "pentest"} <= {f.stem for f in files}, files)
+        self.assertEqual({"security", "design"}, {f.stem for f in files}, files)
         for f in files:
             with self.subTest(lineup=f.stem):
                 lu = crew_lineup.load(f.stem)
@@ -293,18 +293,17 @@ class ShippedLineups(LineupCase):
 
     def test_shipped_lineups_are_listed_by_name(self):
         names = {e["name"]: e for e in crew_lineup.list_lineups()}
-        for name in ("security", "design", "pentest"):
+        for name in ("security", "design"):
             self.assertEqual(names[name]["source"], "package")
+        self.assertNotIn("pentest", names)
         self.assertEqual(names["design"]["roles"], ["researcher", "designer", "prototyper"])
-        self.assertEqual(names["pentest"]["roles"], ["recon", "tester", "reporter"])
 
-    def test_every_pentest_role_requires_authorization_and_scope(self):
-        for r in crew_lineup.load("pentest")["roles"]:
-            for key in ("soul", "skill"):
-                text = r[key].lower()
-                self.assertIn("authoriz", text, "%s %s" % (r["name"], key))
-                self.assertIn("scope", text, "%s %s" % (r["name"], key))
-            self.assertIn("kanban_block", r["skill"], r["name"])
+    def test_blocked_pentest_lineup_is_refused(self):
+        pkg_pentest = str(REPO / "crew-home" / "lineups" / "pentest.json")
+        for target in ("pentest", pkg_pentest):
+            with self.assertRaises(LineupError) as ctx:
+                crew_lineup.load(target)
+            self.assertIn("blocked", str(ctx.exception).lower())
 
 
 class Uninstall(LineupCase):
@@ -327,8 +326,10 @@ class Uninstall(LineupCase):
                 crew_lineup.uninstall_plan(name)
 
     def test_a_shipped_lineup_has_a_plan(self):
-        plan = crew_lineup.uninstall_plan("pentest")
-        self.assertEqual(["recon", "tester", "reporter"], plan["roles"])
+        plan = crew_lineup.uninstall_plan("design")
+        self.assertEqual(["researcher", "designer", "prototyper"], plan["roles"])
+        with self.assertRaises(LineupError):
+            crew_lineup.uninstall_plan("pentest")
 
 
 class PluginCopy(LineupCase):
